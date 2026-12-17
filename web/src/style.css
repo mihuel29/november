@@ -102,6 +102,12 @@ button.danger:hover {
   color: #ffd390;
   margin: 16px 0;
 }
+p.notice {
+  padding: 10px 14px;
+  border-radius: 11px;
+  font-size: 13px;
+  text-align: left;
+}
 .error {
   display: flex;
   align-items: center;
@@ -560,6 +566,69 @@ footer {
 }
 .qr button {
   margin: auto;
+}
+.deviceHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.deviceHead h3 {
+  margin: 0;
+}
+.deviceList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.deviceRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #0d121a;
+  border: 1px solid var(--line);
+}
+.deviceMeta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.deviceMeta code {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.deviceTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.badge {
+  font-size: 11px;
+  font-weight: 650;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #222c38;
+  color: var(--muted);
+}
+.badge.active {
+  background: var(--tint);
+  color: var(--mint);
+}
+.badge.pending {
+  background: #463721;
+  color: #ffd390;
+}
+.badge.revoked {
+  background: #361e28;
+  color: #ffa7a8;
 }
 @media (max-width: 1050px) {
   .app {

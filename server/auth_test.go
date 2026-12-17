@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,6 +164,7 @@ func TestDeviceCredentialsTakePrecedence(t *testing.T) {
 			check := func(method, path string, want int, auth ...string) {
 				t.Helper()
 				r := httptest.NewRequest(method, "/api/v1/"+path, nil)
+				r.Header.Set("Content-Type", "application/json")
 				r.Header.Set("Remote-User", "admin")
 				for _, value := range auth {
 					r.Header.Add("Authorization", value)
@@ -206,21 +209,25 @@ func TestDevicePairingAndRevocation(t *testing.T) {
 	pair := func() (string, string) {
 		t.Helper()
 		w := request("POST", "", "", body, 201)
-		var data map[string]string
+		var data struct {
+			ID        string `json:"device_id"`
+			Token     string `json:"device_token"`
+			ExpiresAt int64  `json:"expires_at"`
+		}
 		if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
 			t.Fatal(err)
 		}
-		id, token := data["device_id"], data["device_token"]
-		if b, err := hex.DecodeString(token); err != nil || len(b) != 32 || !strings.HasPrefix(id, "dev_") {
+		id, token := data.ID, data.Token
+		if b, err := hex.DecodeString(token); err != nil || len(b) != 32 || !strings.HasPrefix(id, "dev_") || data.ExpiresAt <= time.Now().UnixMilli() {
 			t.Fatal("invalid pairing response")
 		}
 		var stored string
 		if err := s.db.QueryRow(`SELECT token_hash FROM devices WHERE device_id=?`, id).Scan(&stored); err != nil {
 			t.Fatal(err)
 		}
-		hash := sha256.Sum256([]byte(token))
-		if stored != hex.EncodeToString(hash[:]) {
-			t.Fatal("wrong stored digest")
+		hash := sha256.Sum256([]byte("november-pending:" + token))
+		if stored != hex.EncodeToString(hash[:]) || stored == tokenHash(token) {
+			t.Fatal("wrong pending digest or compatible with old server")
 		}
 		return "/" + id, token
 	}
@@ -235,4 +242,196 @@ func TestDevicePairingAndRevocation(t *testing.T) {
 	request("DELETE", two, "", "", 204)
 	request("DELETE", two, other, "", 401)
 	request("DELETE", "/unknown", "", "", 404)
+}
+
+func TestPendingInviteActivationListAndWebOnly(t *testing.T) {
+	s := testServer(t)
+	h := s.handler()
+	req := func(method, target, token, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/v1/"+target, strings.NewReader(body))
+		if body != "" || method == "POST" || method == "PUT" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s (bearer=%v): got %d, want %d; body=%.200s", method, target, token != "", w.Code, want, w.Body.Bytes())
+		}
+		return w
+	}
+
+	// Create 4 devices to cover pending, active, expired and revoked states.
+	create := func(label string) (string, string) {
+		t.Helper()
+		w := req("POST", "devices", "", `{"label":"`+label+`"}`, 201)
+		var out struct {
+			ID    string `json:"device_id"`
+			Token string `json:"device_token"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.ID, out.Token
+	}
+
+	pendingID, pendingTok := create("Pending Phone")
+	activeID, inviteTok := create("Active Phone")
+	expiredID, expiredTok := create("Expired Phone")
+	revokedID, revokedTok := create("Revoked Phone")
+
+	// Backdate expiredID's expires_at so it is expired.
+	if _, err := s.db.Exec(`UPDATE devices SET expires_at=? WHERE device_id=?`, time.Now().Add(-time.Minute).UnixMilli(), expiredID); err != nil {
+		t.Fatal(err)
+	}
+	// Expired invite cannot authenticate even on pending routes.
+	req("GET", "devices/me", expiredTok, "", 401)
+	req("POST", "devices/activate", expiredTok, "{}", 401)
+
+	// Revoke revokedID from Web.
+	req("DELETE", "devices/"+revokedID, "", "", 204)
+	req("GET", "devices/me", revokedTok, "", 401)
+
+	// Web cannot call device identity or activation endpoints.
+	req("GET", "devices/me", "", "", 403)
+	req("POST", "devices/activate", "", "{}", 403)
+
+	// Pending invite allowlist vs forbidden routes.
+	me := req("GET", "devices/me", pendingTok, "", 200)
+	if !strings.Contains(me.Body.String(), `"status":"pending"`) || !strings.Contains(me.Body.String(), pendingID) {
+		t.Fatalf("unexpected devices/me: %s", me.Body.String())
+	}
+	req("GET", "events?since=0&limit=1", pendingTok, "", 200)
+	req("GET", "events?since=0&limit=2", pendingTok, "", 403)
+	req("GET", "header", pendingTok, "", 403)
+	req("PUT", "header", pendingTok, "{}", 403)
+	req("POST", "events", pendingTok, `{"events":[]}`, 403)
+	req("GET", "blobs/"+testBlobA, pendingTok, "", 403)
+	req("POST", "blobs/purge", pendingTok, `{"blob_ids":[]}`, 403)
+
+	// Activation rejects JSON null, rotates token, clears expires_at and rejects second activation.
+	req("POST", "devices/activate", inviteTok, "null", 400)
+	actW := req("POST", "devices/activate", inviteTok, "{}", 200)
+	var activated struct {
+		ID    string `json:"device_id"`
+		Token string `json:"device_token"`
+	}
+	if err := json.Unmarshal(actW.Body.Bytes(), &activated); err != nil {
+		t.Fatal(err)
+	}
+	if activated.ID != activeID || len(activated.Token) != 64 || activated.Token == inviteTok {
+		t.Fatalf("bad activation payload: %+v", activated)
+	}
+	req("GET", "devices/me", inviteTok, "", 401)
+	req("POST", "devices/activate", inviteTok, "{}", 401)
+	req("POST", "devices/activate", activated.Token, "{}", 403)
+	meActive := req("GET", "devices/me", activated.Token, "", 200)
+	if !strings.Contains(meActive.Body.String(), `"status":"active"`) {
+		t.Fatalf("expected active status, got %s", meActive.Body.String())
+	}
+
+	// Active Bearer is restricted from Web-only routes.
+	req("PUT", "header", activated.Token, "{}", 403)
+	req("POST", "blobs/purge", activated.Token, `{"blob_ids":[]}`, 403)
+	req("GET", "devices", activated.Token, "", 403)
+	req("POST", "devices", activated.Token, `{"label":"x"}`, 403)
+
+	// Web device listing exposes statuses without leaking tokens or hashes.
+	listW := req("GET", "devices", "", "", 200)
+	rawList := listW.Body.String()
+	for _, secret := range []string{pendingTok, inviteTok, activated.Token, expiredTok, revokedTok, "token_hash"} {
+		if strings.Contains(rawList, secret) {
+			t.Fatalf("device list leaked secret %q", secret)
+		}
+	}
+	var list struct {
+		Devices []deviceInfo `json:"devices"`
+	}
+	if err := json.Unmarshal(listW.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	statuses := map[string]string{}
+	for _, d := range list.Devices {
+		statuses[d.ID] = d.Status
+	}
+	if statuses[pendingID] != "pending" || statuses[activeID] != "active" || statuses[expiredID] != "expired" || statuses[revokedID] != "revoked" {
+		t.Fatalf("unexpected device statuses: %+v", statuses)
+	}
+
+	// Concurrent activation race on pendingID: exactly one 200 and one 401.
+	var wg sync.WaitGroup
+	codes := make(chan int, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest("POST", "/api/v1/devices/activate", strings.NewReader("{}"))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Authorization", "Bearer "+pendingTok)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			codes <- w.Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	var got200, got401 int
+	for c := range codes {
+		switch c {
+		case 200:
+			got200++
+		case 401:
+			got401++
+		default:
+			t.Fatalf("unexpected concurrent activation status: %d", c)
+		}
+	}
+	if got200 != 1 || got401 != 1 {
+		t.Fatalf("expected 1x200 and 1x401, got 200=%d 401=%d", got200, got401)
+	}
+}
+
+func TestCFCachedKeyLookupDoesNotBlockDuringRefresh(t *testing.T) {
+	const issuer = "https://team.cloudflareaccess.com"
+	v, err := newCF(issuer, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.keys = map[string]*rsa.PublicKey{"first": &key.PublicKey}
+	v.expires = time.Now().Add(time.Hour)
+	v.nextRefresh = time.Time{}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	v.client.Transport = mockCerts(func(r *http.Request) (*http.Response, error) {
+		close(started)
+		<-release
+		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := v.key(context.Background(), "unknown")
+		done <- err
+	}()
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := v.key(ctx, "first")
+	if err != nil || got != &key.PublicKey {
+		close(release)
+		t.Fatalf("cached key lookup failed or blocked: got=%v err=%v", got, err)
+	}
+	close(release)
+	if err := <-done; err == nil {
+		t.Fatal("expected unknown kid lookup to fail")
+	}
 }

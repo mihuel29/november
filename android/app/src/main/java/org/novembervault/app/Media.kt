@@ -6,7 +6,12 @@ import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
 import androidx.exifinterface.media.ExifInterface
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -58,6 +63,8 @@ class VaultMedia(context: Context, dir: File, private val api: VaultApi, mk: Byt
     private val blobs = File(dir, "blobs")
     private val master = mk.copyOf()
     private val readers = mutableSetOf<ChunkReader>()
+    private val players = mutableSetOf<() -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val loader = ImageLoader.Builder(app).diskCache(null).build()
     private val permits = Semaphore(3)
     @Volatile private var closed = false
@@ -199,14 +206,32 @@ class VaultMedia(context: Context, dir: File, private val api: VaultApi, mk: Byt
         }
     }
 
+    internal fun registerPlayer(stop: () -> Unit): () -> Unit {
+        val stopNow = synchronized(readers) {
+            if (closed) true else {
+                players.add(stop)
+                false
+            }
+        }
+        if (stopNow) {
+            if (Looper.myLooper() == Looper.getMainLooper()) stop() else mainHandler.post(stop)
+            return {}
+        }
+        return { synchronized(readers) { players.remove(stop) } }
+    }
+
     override fun close() {
-        val open = synchronized(readers) {
+        val (open, activePlayers) = synchronized(readers) {
             if (closed) return
             closed = true
             master.fill(0)
-            readers.toList()
+            readers.toList() to players.toList().also { players.clear() }
         }
         open.forEach { it.close() }
+        if (activePlayers.isNotEmpty()) {
+            val halt = Runnable { activePlayers.forEach { runCatching { it() } } }
+            if (Looper.myLooper() == Looper.getMainLooper()) halt.run() else mainHandler.post(halt)
+        }
         loader.memoryCache?.clear()
         loader.shutdown()
         api.close()
@@ -297,19 +322,42 @@ fun Viewer(media: VaultMedia, item: Item, onClose: () -> Unit) {
 @Composable
 private fun PlayerContent(media: VaultMedia, item: Item) {
     val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var failed by remember { mutableStateOf(false) }
     val exo = remember { ExoPlayer.Builder(context).build() }
-    DisposableEffect(exo) {
+    DisposableEffect(media, exo, lifecycle) {
         val factory = DataSource.Factory { VaultChunkDataSource(media, item) }
         val source = ProgressiveMediaSource.Factory(factory)
             .createMediaSource(MediaItem.fromUri("vault://local/media"))
         exo.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) { failed = true }
         })
-        exo.setMediaSource(source)
-        exo.prepare()
-        exo.playWhenReady = true
-        onDispose { exo.release() }
+        var released = false
+        var stopped = false
+        val stopPlayer = {
+            stopped = true
+            if (!released) {
+                exo.playWhenReady = false
+                exo.stop()
+                exo.clearMediaItems()
+            }
+        }
+        val unregister = media.registerPlayer(stopPlayer)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) stopPlayer()
+        }
+        lifecycle.addObserver(observer)
+        if (!stopped) {
+            exo.setMediaSource(source)
+            exo.prepare()
+            exo.playWhenReady = true
+        }
+        onDispose {
+            released = true
+            lifecycle.removeObserver(observer)
+            unregister()
+            exo.release()
+        }
     }
     AndroidView(
         factory = { PlayerView(it).apply { useController = true; player = exo } },

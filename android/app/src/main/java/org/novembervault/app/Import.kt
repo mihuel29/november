@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract.Document
+import android.provider.MediaStore.MediaColumns
 import android.provider.OpenableColumns
 import androidx.core.graphics.scale
 import org.json.JSONObject
@@ -32,7 +33,11 @@ fun importDocument(
                 .takeIf { it >= 0 && !cursor.isNull(it) }?.let { cursor.getString(it) }
             name = value(OpenableColumns.DISPLAY_NAME)?.takeIf { it.isNotBlank() } ?: name
             size = value(OpenableColumns.SIZE)?.toLongOrNull()?.takeIf { it >= 0 } ?: -1L
-            modified = value(Document.COLUMN_LAST_MODIFIED)?.toLongOrNull()?.takeIf { it > 0 } ?: modified
+            val docModified = value(Document.COLUMN_LAST_MODIFIED)?.toLongOrNull()?.takeIf { it > 0 }
+            val dateTaken = value(MediaColumns.DATE_TAKEN)?.toLongOrNull()?.takeIf { it > 0 }
+            val dateModified = value(MediaColumns.DATE_MODIFIED)?.toLongOrNull()?.takeIf { it > 0 }
+                ?.let { if (it < 100_000_000_000L) it * 1000L else it }
+            modified = docModified ?: dateTaken ?: dateModified ?: modified
         }
     }
     val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"

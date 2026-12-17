@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { blobKey, ENC, encryptChunk, PLAIN, type Bytes } from '../src/crypto'
-import { parseRange, readBlob, validVideo, videoURL } from '../src/stream'
+import { parseRange, readBlob, readRecord, validVideo, videoURL } from '../src/stream'
 
 const id = '12'.repeat(16)
 const makeKey = () => blobKey(new Uint8Array(32), id)
@@ -78,6 +78,33 @@ test('downloads reject full responses, shifted ranges and truncated chunks', asy
     vi.stubGlobal('fetch', async () => res)
     await expect(readBlob(id, 1, key, signal).next()).rejects.toThrow()
   }
+})
+
+test('readRecord caps body length even when Content-Length is omitted', async () => {
+  const validStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(20).fill(1))
+      controller.enqueue(new Uint8Array(20).fill(2))
+      controller.close()
+    },
+  })
+  const ok = await readRecord(new Response(validStream, { status: 200 }), 40)
+  expect(ok).toHaveLength(40)
+
+  const oversized = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(30))
+      controller.enqueue(new Uint8Array(15))
+      controller.close()
+    },
+  })
+  await expect(readRecord(new Response(oversized, { status: 200 }), 40)).rejects.toThrow(/maior/)
+  await expect(
+    readRecord(new Response(new Uint8Array(20), { status: 200, headers: { 'Content-Length': '40' } }), 40),
+  ).rejects.toThrow(/incompleto/)
+  await expect(
+    readRecord(new Response(new Uint8Array(27), { status: 200, headers: { 'Content-Length': '27' } }), 40),
+  ).rejects.toThrow(/inválido/)
 })
 
 test('worker authorizes a video per tab, seeks across chunks and fails closed after lock', async () => {

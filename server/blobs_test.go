@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -83,6 +84,8 @@ func TestBlobValidationAndPurge(t *testing.T) {
 	blobRequest(t, h, "POST", testBlobA+"/commit", []byte(`{"enc_size":28,"chunks":2}`), "", 400)
 	blobRequest(t, h, "POST", testBlobA+"/commit", []byte(`{"enc_size":28,"chunks":1}`), "", 204)
 	blobRequest(t, h, "POST", "purge", []byte(`{"blob_ids":["`+testBlobA+`","../other"]}`), "", 400)
+	overLimit := `{"blob_ids":["` + strings.Repeat(testBlobA+`","`, 500) + testBlobA + `"]}`
+	blobRequest(t, h, "POST", "purge", []byte(overLimit), "", 400)
 	if w := blobRequest(t, h, "GET", testBlobA, nil, "", 200); !bytes.Equal(w.Body.Bytes(), data) {
 		t.Fatal("short retry retained stale tail")
 	}
@@ -112,6 +115,10 @@ func TestBlobRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec(`UPDATE blobs SET state='deleted' WHERE blob_id=?`, testBlobB); err != nil {
+		t.Fatal(err)
+	}
+	// Historical deleted tombstones without files on disk must not hinder recovery.
+	if _, err := s.db.Exec(`INSERT INTO blobs VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,'deleted',1)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.initBlobs(); err != nil {

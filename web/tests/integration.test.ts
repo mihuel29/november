@@ -115,14 +115,35 @@ it.skipIf(process.env.VAULT_TEST_ORIGIN !== origin)(
         body: JSON.stringify({ label: 'Emulador' }),
       })
       expect(pair.status).toBe(201)
-      const { device_id, device_token } = await pair.json()
+      const { device_id, device_token, expires_at } = await pair.json()
       expect(device_id).toMatch(/^dev_[0-9a-f]{32}$/)
       expect(device_token).toMatch(/^[0-9a-f]{64}$/)
-      const headers = { Authorization: `Bearer ${device_token}` }
+      expect(expires_at).toBeGreaterThan(Date.now())
+      const invitation = { Authorization: `Bearer ${device_token}`, 'Content-Type': 'application/json' }
+      const devices = async () => (await (await api('devices')).json()).devices
+      const pending = await devices()
+      expect(pending).toMatchObject([{ device_id, status: 'pending', label: 'Emulador' }])
+      expect(JSON.stringify(pending)).not.toContain('token')
+      expect((await api('header', { headers: invitation })).status).toBe(403)
+      expect((await api('events', { headers: invitation })).status).toBe(403)
+      expect((await api('events?since=0&limit=1', { headers: invitation })).status).toBe(200)
+      expect(await (await api('devices/me', { headers: invitation })).json()).toMatchObject({ device_id, status: 'pending' })
+      const activated = await api('devices/activate', { method: 'POST', headers: invitation, body: '{}' })
+      expect(activated.status).toBe(200)
+      const active = await activated.json()
+      expect(active.device_id).toBe(device_id)
+      expect(active.device_token).not.toBe(device_token)
+      expect((await api('devices/me', { headers: invitation })).status).toBe(401)
+      const headers = { Authorization: `Bearer ${active.device_token}` }
+      expect((await devices())[0].status).toBe('active')
       expect((await api('header', { headers })).status).toBe(200)
+      expect((await api('header', { method: 'PUT', headers })).status).toBe(403)
+      expect((await api('blobs/purge', { method: 'POST', headers })).status).toBe(403)
+      expect((await api('devices', { headers })).status).toBe(403)
       expect((await api('devices', { method: 'POST', headers })).status).toBe(403)
       expect((await api(`devices/${device_id}`, { method: 'DELETE', headers })).status).toBe(204)
       expect((await api('header', { headers })).status).toBe(401)
+      expect((await devices())[0].status).toBe('revoked')
     } finally {
       controller.abort()
       vi.unstubAllGlobals()

@@ -28,6 +28,7 @@ func call(t *testing.T, h http.Handler, method, path string, body any, tag strin
 		t.Fatal(err)
 	}
 	r := httptest.NewRequest(method, "/api/v1/"+path, bytes.NewReader(b))
+	r.Header.Set("Content-Type", "application/json")
 	if tag != "" {
 		r.Header.Set("If-Match", tag)
 	}
@@ -38,9 +39,7 @@ func call(t *testing.T, h http.Handler, method, path string, body any, tag strin
 	}
 	return w
 }
-func TestHeaderCAS(t *testing.T) {
-	s := testServer(t)
-	h := s.handler()
+func sampleHeader() envelope {
 	var e envelope
 	e.Version = 1
 	e.KDF.Alg = "argon2id"
@@ -51,6 +50,12 @@ func TestHeaderCAS(t *testing.T) {
 	e.Wrap.Alg = "aes-256-gcm"
 	e.Wrap.Nonce = make([]byte, 12)
 	e.Wrap.Ciphertext = make([]byte, 48)
+	return e
+}
+func TestHeaderCAS(t *testing.T) {
+	s := testServer(t)
+	h := s.handler()
+	e := sampleHeader()
 	zero := call(t, h, "GET", "header", nil, "", 404).Header().Get("ETag")
 	if zero != `"0"` {
 		t.Fatal(zero)
@@ -69,6 +74,84 @@ func TestHeaderCAS(t *testing.T) {
 	if next == tag || next != w.Header().Get("ETag") || !bytes.Equal(expected, w.Body.Bytes()) {
 		t.Fatal("header overwritten")
 	}
+}
+
+func TestIncompleteStorageDoesNotInitialize(t *testing.T) {
+	for _, name := range []string{"vault.header", "vault.db-wal", "blobs/" + testBlobA} {
+		s := &server{dir: t.TempDir()}
+		path := filepath.Join(s.dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("sentinel"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.open(); err == nil {
+			s.db.Close()
+			t.Fatalf("opened incomplete data with %s", name)
+		}
+		if _, err := os.Stat(filepath.Join(s.dir, "vault.db")); !os.IsNotExist(err) {
+			t.Fatal("created a replacement catalog")
+		}
+	}
+	s := testServer(t)
+	h := s.handler()
+	e := encryptedEvent{"01234567-89ab-4def-8123-456789abcdef", make([]byte, 12), make([]byte, 20)}
+	call(t, h, "POST", "events", map[string]any{"events": []encryptedEvent{e}}, "", 200)
+	if tag := call(t, h, "GET", "header", nil, "", 409).Header().Get("ETag"); tag != "" {
+		t.Fatal("unexpected initialization tag")
+	}
+	call(t, h, "PUT", "header", sampleHeader(), `"0"`, 409)
+	if err := os.WriteFile(filepath.Join(s.dir, "vault.header"), []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call(t, h, "GET", "header", nil, "", 500)
+}
+
+func TestOriginAndMediaType(t *testing.T) {
+	s := testServer(t)
+	h := s.handler()
+	for _, tc := range []struct {
+		origin, site, media string
+		want int
+	}{
+		{"https://other.example", "cross-site", "application/json", 403},
+		{"https://other.example", "", "application/json", 403},
+		{"null", "", "text/plain", 403},
+		{"", "", "text/plain", 415},
+		{"", "", "", 415},
+		{"https://vault.example", "same-origin", "application/json; charset=utf-8", 204},
+		{"", "", "application/json", 204},
+	} {
+		r := httptest.NewRequest("POST", "https://vault.example/api/v1/blobs/purge", strings.NewReader(`{"blob_ids":[]}`))
+		for k, v := range map[string]string{"Origin":tc.origin,"Sec-Fetch-Site":tc.site,"Content-Type":tc.media} {
+			if v != "" { r.Header.Set(k,v) }
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w,r)
+		if w.Code != tc.want || w.Header().Get("X-Frame-Options") != "DENY" {
+			t.Fatalf("%+v: got %d", tc, w.Code)
+		}
+	}
+}
+
+func TestEventCountAndAdmission(t *testing.T) {
+	h := testServer(t).handler()
+	e := encryptedEvent{"01234567-89ab-4def-8123-456789abcdef", make([]byte, 12), make([]byte, 20)}
+	batch := make([]encryptedEvent, 501)
+	for i := range batch { batch[i] = e }
+	call(t,h,"POST","events",map[string]any{"events":batch},"",400)
+	call(t,h,"POST","events",map[string]any{"events":batch[:500]},"",200)
+	var handler http.HandlerFunc
+	var nested bool
+	handler = limited(1, func(w http.ResponseWriter, r *http.Request) {
+		if !nested {
+			nested = true
+			call(t, handler, "GET", "events", nil, "", 503)
+		}
+		w.WriteHeader(204)
+	})
+	for range 2 { call(t, handler, "GET", "events", nil, "", 204) }
 }
 func TestEventsAtomicReplayAndCursor(t *testing.T) {
 	h := testServer(t).handler()

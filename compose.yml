@@ -8,6 +8,8 @@ services:
       AUTH_PROXY_HEADER: ${AUTH_PROXY_HEADER:-}
       CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
       CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
+      VAULT_PART_TTL: ${VAULT_PART_TTL:-}
+      VAULT_PART_DRY_RUN: ${VAULT_PART_DRY_RUN:-false}
     ports:
       - "127.0.0.1:8480:8480"
     volumes:

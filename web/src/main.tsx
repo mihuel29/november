@@ -77,7 +77,7 @@ function App() {
     }
   }, [s, minutes])
   if (s) return <Home s={s} lock={lock} minutes={minutes} timeout={timeout} />
-  const setup = !!box && !box.header
+  const setup = box?.tag === '"0"' && box.header === undefined
   return (
     <main className="gate">
       <div className="gateBrand">
@@ -94,11 +94,9 @@ function App() {
           work(true)
           try {
             const pass = password(e.currentTarget, setup)
-            const session = await unlock(box, pass, c.signal)
-            if (!c.signal.aborted) {
-              last.current = Date.now()
-              set(session)
-            }
+            last.current = Date.now()
+            const session = await unlock(box, pass, c.signal, minutes * 60000)
+            if (!session.signal.aborted) set(session)
           } catch (e) {
             if (!c.signal.aborted) warn(message(e))
           } finally {
@@ -139,6 +137,7 @@ function App() {
             </button>
           )
         )}
+        {busy && <button className="cancel-open" type="button" onClick={lock}>Cancelar</button>}
         <small className="secure">
           <ShieldCheck size={16} /> Criptografia de ponta a ponta
         </small>

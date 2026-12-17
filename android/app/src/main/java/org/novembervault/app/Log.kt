@@ -1,10 +1,14 @@
 package org.novembervault.app
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.security.GeneralSecurityException
 import java.util.Base64
 import java.util.UUID
 
@@ -17,23 +21,63 @@ data class Item(
 private const val PAGE = 500
 private const val MAX_SAFE = 9007199254740991L
 private val blobId = Regex("[0-9a-f]{32}")
+private val eventId = Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 private val operations = setOf(
     "FOLDER_CREATE", "FILE_CREATE", "NODE_UPDATE", "NODE_TRASH", "NODE_RESTORE", "NODE_PURGE"
 )
 
 private fun JSONObject.text(key: String) = opt(key) as? String
-private fun JSONObject.integer(key: String): Long {
-    val number = get(key) as Number
-    val n = number.toLong()
-    require(n in -MAX_SAFE..MAX_SAFE && n.toDouble() == number.toDouble())
-    return n
+private fun Any?.safeInteger(): Long? {
+    if (this !is Number) return null
+    val n = toLong()
+    return n.takeIf { it in -MAX_SAFE..MAX_SAFE && it.toDouble() == toDouble() }
 }
+
+// UI-safe; never attach exceptions that might quote a decrypted payload or credentials.
+class LogDiagnosticException(message: String) : IOException(message)
 
 private data class LogEvent(val id: String, val ts: Long, val op: String, val payload: JSONObject) {
     val node = requireNotNull(payload.text("node_id"))
     init {
         require(id.isNotEmpty() && ts in -MAX_SAFE..MAX_SAFE && op in operations)
     }
+}
+
+private fun JSONObject.sequenceAfter(previous: Long): Long {
+    val seq = opt("seq").safeInteger()
+    if (seq == null || seq <= previous) throw LogDiagnosticException("Sequência inválida após $previous.")
+    return seq
+}
+
+private fun decodeEvent(row: JSONObject, key: ByteArray): LogEvent {
+    try {
+        val decoder = Base64.getDecoder()
+        val nonce = decoder.decode(requireNotNull(row.text("nonce_b64")))
+        val cipher = decoder.decode(requireNotNull(row.text("ciphertext_b64")))
+        require(nonce.size == 12 && cipher.size in 16..65536)
+        val bytes = Crypto.open(key, nonce, cipher)
+        val json = try {
+            val tokener = JSONTokener(bytes.decodeToString(throwOnInvalidSequence = true))
+            JSONObject(tokener).also { require(tokener.nextClean() == '\u0000') }
+        } finally {
+            bytes.fill(0)
+        }
+        val id = requireNotNull(json.text("event_id"))
+        require(id == row.text("event_id"))
+        return LogEvent(id, requireNotNull(json.opt("ts_ms").safeInteger()),
+            requireNotNull(json.text("op")), json.getJSONObject("payload"))
+    } catch (error: Exception) {
+        val reason = if (error is GeneralSecurityException) "Falha de autenticação GCM" else "Evento inválido"
+        val seq = row.opt("seq").safeInteger()?.let { "seq $it" } ?: "registro local"
+        val id = row.text("event_id")?.takeIf { eventId.matches(it) }?.let { ", $it" }.orEmpty()
+        throw LogDiagnosticException("$reason ($seq$id). Confira a chave ou restaure um backup íntegro.")
+    }
+}
+
+internal fun verifyPairingEvent(row: JSONObject, mk: ByteArray) {
+    row.sequenceAfter(0)
+    val key = Crypto.logKey(mk)
+    try { decodeEvent(row, key) } finally { key.fill(0) }
 }
 
 private fun merge(events: Collection<LogEvent>): Map<String, Item> {
@@ -116,10 +160,15 @@ class VaultLog internal constructor(
     private val blobs = File(dir, "blobs")
     private val key = Crypto.logKey(mk)
     private val removed = mutableSetOf<String>()
-    private var clock = 0L
+    @Volatile private var clock = 0L
     private var cursor = 0L
     private var segment = 0L
     private var loaded = false
+    @Volatile private var needsSync = false
+    @Volatile var cleanupPending = false
+        private set
+    val clockAhead: Boolean get() = clock > System.currentTimeMillis() + 86_400_000L
+    val writeBlocked: Boolean get() = needsSync || clock >= MAX_SAFE
 
     // Detach plaintext immediately on lock, even while a serialized request is in flight.
     private class State {
@@ -135,21 +184,9 @@ class VaultLog internal constructor(
         key.fill(0)
     }
 
-    private fun decode(row: JSONObject): LogEvent {
-        active()
-        val decoder = Base64.getDecoder()
-        val nonce = decoder.decode(row.getString("nonce_b64"))
-        val cipher = decoder.decode(row.getString("ciphertext_b64"))
-        require(nonce.size == 12 && cipher.size in 16..65536)
-        val bytes = Crypto.open(key, nonce, cipher)
-        val json = try {
-            JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
-        } finally {
-            bytes.fill(0)
-        }
-        val id = requireNotNull(json.text("event_id"))
-        require(id == row.text("event_id"))
-        return LogEvent(id, json.integer("ts_ms"), requireNotNull(json.text("op")), json.getJSONObject("payload"))
+    private fun writable() {
+        if (needsSync) throw LogDiagnosticException("Histórico incompleto. Sincronize antes de fazer alterações.")
+        if (clock >= MAX_SAFE) throw LogDiagnosticException("Limite do relógio do cofre atingido. Somente leitura.")
     }
 
     private fun encode(event: LogEvent): JSONObject {
@@ -166,17 +203,14 @@ class VaultLog internal constructor(
     // Each atomic segment is a page of encrypted envelopes. Only GET pages advance
     // the cursor: other clients may have posted between our last GET and a POST.
     private fun accept(rows: JSONArray, pulled: Boolean, replay: Boolean = false) {
-        require(rows.length() in 1..PAGE)
+        if (rows.length() !in 1..PAGE) throw LogDiagnosticException("Tamanho de página inválido após $cursor.")
         var next = cursor
         val boxes = JSONArray()
         val events = List(rows.length()) { i ->
-            val row = rows.getJSONObject(i)
-            val event = decode(row)
-            if (pulled) {
-                val seq = row.integer("seq")
-                require(seq > next)
-                next = seq
-            }
+            active()
+            val row = rows.optJSONObject(i) ?: throw LogDiagnosticException("Registro inválido após $next.")
+            if (pulled) next = row.sequenceAfter(next)
+            val event = decodeEvent(row, key)
             if (!replay) {
                 val box = JSONObject().put("event_id", event.id).put("nonce_b64", row.getString("nonce_b64"))
                     .put("ciphertext_b64", row.getString("ciphertext_b64"))
@@ -208,14 +242,22 @@ class VaultLog internal constructor(
         val current = active()
         if (loaded) return
         check(journal.isDirectory || journal.mkdirs())
-        val files = checkNotNull(journal.listFiles()).filter { it.name != "pending" }.sortedBy { it.name.toLong() }
-        for (file in files.drop(segment.toInt())) {
-            require(file.name == (segment + 1).toString())
-            val rows = JSONArray(file.readText())
-            accept(rows, rows.getJSONObject(0).has("seq"), replay = true)
+        val files = checkNotNull(journal.listFiles()).filter { it.name != "pending" }.sortedBy { it.name.toLongOrNull() }
+        try {
+            for (file in files.drop(segment.toInt())) {
+                if (file.name != (segment + 1).toString()) throw LogDiagnosticException("Falta o segmento local ${segment + 1}.")
+                val rows = try { JSONArray(file.readText()) } catch (_: JSONException) {
+                    throw LogDiagnosticException("Segmento local ${segment + 1} inválido.")
+                }
+                accept(rows, rows.optJSONObject(0)?.has("seq") == true, replay = true)
+            }
+        } catch (error: LogDiagnosticException) {
+            needsSync = true
+            current.items = merge(current.history.values)
+            throw error
         }
         current.items = merge(current.history.values)
-        clean(remote = false)
+        clean()
         loaded = true
     }
 
@@ -223,26 +265,43 @@ class VaultLog internal constructor(
         load()
         while (true) {
             active()
-            val rows = request("events?since=$cursor&limit=$PAGE", "GET", null).getJSONArray("events")
-            if (rows.length() > 0) accept(rows, pulled = true)
+            val result = request("events?since=$cursor&limit=$PAGE", "GET", null)
+            active()
+            val rows = try {
+                val page = result.optJSONArray("events") ?: throw LogDiagnosticException("Página inválida após $cursor.")
+                if (page.length() > 0) accept(page, pulled = true)
+                page
+            } catch (error: LogDiagnosticException) {
+                needsSync = true
+                throw error
+            }
             if (rows.length() < PAGE) return
         }
     }
 
     private fun create(op: String, payload: JSONObject): LogEvent {
-        clock = maxOf(System.currentTimeMillis(), clock + 1)
+        writable()
+        val next = maxOf(System.currentTimeMillis(), clock + 1)
+        if (next > MAX_SAFE) throw LogDiagnosticException("Relógio inválido. Verifique a data do aparelho.")
+        clock = next
         return LogEvent(UUID.randomUUID().toString(), clock, op, payload)
     }
 
     private fun append(events: List<LogEvent>) {
         val rows = JSONArray(events.map(::encode))
         active()
-        request("events", "POST", JSONObject().put("events", rows))
+        val reply = request("events", "POST", JSONObject().put("events", rows))
+        active()
+        val seqs = reply.optJSONArray("seqs")
+        if (seqs == null || seqs.length() != events.size || events.indices.any { (seqs.opt(it).safeInteger() ?: 0L) <= 0 }) {
+            needsSync = true
+            throw LogDiagnosticException("Confirmação de gravação inválida. Sincronize antes de tentar novamente.")
+        }
         accept(rows, pulled = false)
     }
 
-    // Tombstones are also the durable retry queue for interrupted cleanup.
-    private fun clean(remote: Boolean) {
+    // Tombstones drive local retries only. Physical deletion on the server belongs to Web.
+    private fun clean() {
         val current = active()
         val pending = linkedSetOf<String>()
         for (event in current.history.values) {
@@ -253,25 +312,30 @@ class VaultLog internal constructor(
                 if (blobId.matches(id) && id !in removed) pending.add(id)
             }
         }
+        cleanupPending = false
         if (pending.isEmpty()) return
         for (item in current.items.values) {
             item.blob?.let(pending::remove)
             item.thumb?.let(pending::remove)
         }
         for (id in pending) {
-            Files.deleteIfExists(File(blobs, id).toPath())
-            Files.deleteIfExists(File(blobs, "$id.part").toPath())
-        }
-        if (remote) for (batch in pending.chunked(PAGE)) {
             active()
-            request("blobs/purge", "POST", JSONObject().put("blob_ids", JSONArray(batch)))
-            removed.addAll(batch)
+            try {
+                Files.deleteIfExists(File(blobs, id).toPath())
+                Files.deleteIfExists(File(blobs, "$id.part").toPath())
+                removed.add(id)
+            } catch (_: IOException) {
+                cleanupPending = true
+            } catch (_: SecurityException) {
+                cleanupPending = true
+            }
         }
     }
 
     @Synchronized fun sync() {
         pull()
-        clean(remote = true)
+        needsSync = false
+        clean()
     }
 
     @Synchronized fun publish(op: String, payload: JSONObject) {
@@ -279,16 +343,17 @@ class VaultLog internal constructor(
         val event = create(op, JSONObject(payload.toString()))
         require(event.node != "root")
         append(listOf(event))
-        if (op == "NODE_PURGE") clean(remote = true)
+        if (op == "NODE_PURGE") clean()
     }
 
     @Synchronized fun purge(ids: List<String>) {
+        writable()
         pull()
         for (batch in purgeOrder(items, ids).chunked(PAGE)) {
             append(batch.map { item ->
                 create("NODE_PURGE", JSONObject().put("node_id", item.id).put("blob_ids", JSONArray(item.blobs())))
             })
         }
-        clean(remote = true)
+        clean()
     }
 }

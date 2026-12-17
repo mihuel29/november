@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -26,10 +27,14 @@ type server struct {
 	proxyHeader      string
 	cf               *cfVerifier
 	blobMu, headerMu sync.Mutex
+	uploading        map[string]int // HTTP writes in flight, guarded by blobMu
 }
 
 func (s *server) open() error {
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return err
+	}
+	if err := checkDataDir(s.dir); err != nil {
 		return err
 	}
 	db, err := sql.Open("sqlite", filepath.Join(s.dir, "vault.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
@@ -40,6 +45,9 @@ func (s *server) open() error {
 	s.db = db
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS devices(device_id TEXT PRIMARY KEY,label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,created_at INTEGER NOT NULL,revoked_at INTEGER);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT UNIQUE NOT NULL,device_id TEXT NOT NULL,created_at INTEGER NOT NULL,nonce BLOB NOT NULL,ciphertext BLOB NOT NULL);`)
+	if err == nil {
+		err = s.initDevices()
+	}
 	if err == nil {
 		err = s.initBlobs()
 	}
@@ -58,6 +66,11 @@ func fail(w http.ResponseWriter, status int) {
 	respond(w, status, map[string]string{"error": http.StatusText(status)})
 }
 func decode(w http.ResponseWriter, r *http.Request, v any, maxBytes int64) bool {
+	media, _, parseErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if len(r.Header.Values("Content-Type")) != 1 || parseErr != nil || media != "application/json" {
+		fail(w, http.StatusUnsupportedMediaType)
+		return false
+	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
 	d.DisallowUnknownFields()
 	err := d.Decode(v)
@@ -76,12 +89,38 @@ func decode(w http.ResponseWriter, r *http.Request, v any, maxBytes int64) bool 
 	return false
 }
 
+func (s *server) webOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if deviceID(r) != "" {
+			fail(w, http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// Bound simultaneous allocations, not the length of a video stream. Apply
+// after authentication and before reading the body or querying SQLite.
+func limited(n int, next http.HandlerFunc) http.HandlerFunc {
+	slots := make(chan struct{}, n)
+	return func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+			next(w, r)
+		default:
+			w.Header().Set("Retry-After", "2")
+			fail(w, http.StatusServiceUnavailable)
+		}
+	}
+}
+
 func (s *server) handler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /api/v1/header", s.header)
-	m.HandleFunc("PUT /api/v1/header", s.header)
-	m.HandleFunc("POST /api/v1/events", s.appendEvents)
-	m.HandleFunc("GET /api/v1/events", s.events)
+	m.HandleFunc("PUT /api/v1/header", s.webOnly(s.header))
+	m.HandleFunc("POST /api/v1/events", limited(4, s.appendEvents))
+	m.HandleFunc("GET /api/v1/events", limited(4, s.events))
 	s.devices(m)
 	s.blobs(m)
 	root := http.NewServeMux()
@@ -96,13 +135,17 @@ func (s *server) handler() http.Handler {
 		}
 		respond(w, 200, map[string]string{"status": "ok"})
 	})
-	root.Handle("/api/", s.auth(m))
+	protection := http.NewCrossOriginProtection()
+	protection.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fail(w, 403) }))
+	root.Handle("/api/", protection.Handler(s.auth(m)))
 	if s.dist != "" {
 		root.Handle("/", s.auth(http.FileServer(http.Dir(s.dist))))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		w.Header().Set("X-Frame-Options", "DENY")
 		root.ServeHTTP(w, r)
 	})
 }
@@ -173,6 +216,10 @@ func run() error {
 	defer stop()
 	listener, err := net.Listen("tcp4", h.Addr)
 	if err != nil {
+		return err
+	}
+	if err := s.startMaintenance(ctx, os.Getenv); err != nil {
+		listener.Close()
 		return err
 	}
 	done := make(chan error, 1)

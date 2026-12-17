@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -54,6 +55,36 @@ func saveHeader(path string, data []byte) error {
 }
 func headerTag(data []byte) string { return fmt.Sprintf(`"%x"`, sha256.Sum256(data)) }
 
+// Never let SQLite create an empty catalog alongside previously stored data.
+// This cannot distinguish a wrong, completely empty mount from a new vault.
+func checkDataDir(dir string) error {
+	info, err := os.Stat(filepath.Join(dir, "vault.db"))
+	if err == nil && info.Size() > 0 {
+		return nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	incomplete := errors.New("vault database missing or empty alongside existing data; check the mount and restore the complete backup")
+	for _, name := range []string{"vault.header", "vault.db-wal", "vault.db-shm", "vault.db-journal"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return incomplete
+		}
+	}
+	blobs, err := os.Open(filepath.Join(dir, "blobs"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer blobs.Close()
+	if _, err := blobs.Readdirnames(1); err != io.EOF {
+		return incomplete
+	}
+	return nil
+}
+
 func (s *server) header(w http.ResponseWriter, r *http.Request) {
 	put := r.Method == "PUT"
 	var h envelope
@@ -77,7 +108,25 @@ func (s *server) header(w http.ResponseWriter, r *http.Request) {
 	}
 	tag := headerTag(data)
 	if missing {
+		// Check both GET and PUT: never issue or accept the initial CAS tag
+		// for a catalog that already contains vault data.
+		var occupied bool
+		if err := s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM events)
+			OR EXISTS(SELECT 1 FROM blobs) OR EXISTS(SELECT 1 FROM devices)`).Scan(&occupied); err != nil {
+			fail(w, 500)
+			return
+		}
+		if occupied {
+			fail(w, http.StatusConflict)
+			return
+		}
 		tag = `"0"`
+	} else {
+		var stored envelope
+		if json.Unmarshal(data, &stored) != nil || !stored.valid() {
+			fail(w, 500)
+			return
+		}
 	}
 	w.Header().Set("ETag", tag)
 	if !put {

@@ -65,6 +65,35 @@ export function parseRange(value: string | null, size: number): ByteRange | null
   return { start, end: Math.min(end, size - 1) }
 }
 
+// Bound the body even if Content-Length is absent or a proxy reports the wrong size.
+export async function readRecord(res: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+  const declared = res.headers.get('Content-Length')
+  const size = declared === null ? limit : Number(declared)
+  if (!res.body || !Number.isSafeInteger(size) || size < 28 || size > limit || limit > ENC) {
+    await res.body?.cancel()
+    throw new Error('Tamanho cifrado inválido.')
+  }
+  const data = new Uint8Array(size)
+  const reader = res.body.getReader()
+  let used = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (used + value.length > size) {
+        await reader.cancel()
+        throw new Error('Resposta maior que o registro cifrado.')
+      }
+      data.set(value, used)
+      used += value.length
+    }
+    if (declared !== null && used !== size) throw new Error('Chunk cifrado incompleto.')
+    return data.subarray(0, used)
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 // Always authenticate the full encrypted chunk before returning any slice.
 // Request the key *after* the network read: no key held while the SW is idle.
 export async function readChunk(
@@ -95,7 +124,7 @@ export async function readChunk(
     await res.body?.cancel()
     throw new Error('Intervalo cifrado inválido.')
   }
-  const data = new Uint8Array(await res.arrayBuffer())
+  const data = await readRecord(res, expected)
   if (data.length !== expected) throw new Error('Chunk cifrado incompleto.')
   signal.throwIfAborted()
   const key = await getKey()

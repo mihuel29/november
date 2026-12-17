@@ -141,11 +141,11 @@ Keep `Range`, `Content-Range`, `Authorization`, `ETag` and `If-Match` intact. Av
 
 ## Android LAN access
 
-The current app needs a **literal RFC 1918 IPv4** origin, such as `https://192.168.1.10`, optionally with a port. DNS names, paths, loopback, IPv6 and direct Tailscale CGNAT addresses are not supported. A VPN subnet route to a private LAN IP can work. The browser and phone can use different origins pointing to the same Go service.
+The Android app accepts **HTTPS** origins pointing to a literal RFC 1918 IPv4 address (such as `https://192.168.1.10`), a CGNAT IPv4 address (`100.64.0.0/10`, such as Tailscale), or an internal multi-label DNS hostname (such as `https://vault.lan` or `https://box.tailnet.ts.net`), optionally with a port. On every DNS lookup, Android filters resolved addresses strictly to RFC 1918 or CGNAT IPv4; public IPs, loopback, IPv6, paths, queries and userinfo are rejected. The browser and phone can use different origins pointing to the same Go service.
 
-1. Reserve an IP. Terminate TLS on a LAN-only proxy with a certificate containing the exact **IP address SAN**, issued by a CA trusted by the app. Go itself speaks HTTP. A user-installed CA is not automatically trusted by modern Android apps. For a private build, you can add your public CA certificate to `res/raw` and reference it in a host-specific `domain-config` with `trust-anchors`. Never bundle its private key or disable verification.
+1. Reserve a LAN/VPN IP or internal hostname. Terminate TLS on a LAN-only proxy with a certificate matching that IP SAN or hostname, issued by a CA trusted by the app. Go itself speaks HTTP. A user-installed CA is not automatically trusted by modern Android apps. For a private build, you can add your public CA certificate to `res/raw` and reference it in a host-specific `domain-config` with `trust-anchors`. Never bundle its private key or disable verification.
 2. The app sends `Authorization: Bearer …` and does not follow SSO redirects. A separate LAN-only proxy can forward `/api/v1/` with that header unchanged, strip all Web identity headers (including `Cf-Access-Jwt-Assertion` and your configured proxy header), and deny non-Bearer requests. Leave token validation to Go. Restrict network access even on the LAN. Do not expose the raw `trusted_proxy` listener to phones.
-3. In the unlocked Web app select **Parear Android**, enter a nonsensitive label and this private origin, then scan the QR. Set a pattern, normal PIN and distinct panic PIN. Save the device ID securely: the API has no listing endpoint. The two-minute timer hides the QR but **does not revoke the token**. Revoke abandoned pairings from Web. Wait for mirroring to complete before going offline.
+3. In the unlocked Web app select **Parear Android**, enter a nonsensitive label and this private origin, then scan the QR. Pending invitations expire automatically after 10 minutes on the server (the two-minute on-screen timer hides the QR earlier) and swap to a rotated active token upon completion. Use the Web device list (`Parear Android`) to check status (`Ativo`, `Pendente`, `Expirado`, `Revogado`) and revoke any device or abandoned invite with one click. Wait for mirroring to complete before going offline.
 
 **Private development exception:** HTTP discloses a long-lived device token and allows traffic manipulation. Prefer TLS. If an isolated setup absolutely requires HTTP, make a private build with the following sibling of `base-config` in [the Android network policy](../android/app/src/main/res/xml/network_security_config.xml), substituting only your own private IP. Leave the global deny in place. Rebuild, use `http://192.168.1.10:8480` and keep the change out of Git. Only port 8480 is permitted by the client for cleartext. This does not make an HTTP LAN origin suitable for the Web app.
 
@@ -154,6 +154,11 @@ The current app needs a **literal RFC 1918 IPv4** origin, such as `https://192.1
     <domain includeSubdomains="false">192.168.1.10</domain>
 </domain-config>
 ```
+
+## Maintenance and storage safety
+
+- **Stale partial upload cleanup:** Set `VAULT_PART_TTL` (for example `168h`, minimum `1m`) to periodically remove abandoned `uploading` `.part` files and orphan `.part` uploads older than the TTL while preserving active chunk transfers and promoting interrupted commits. Test first with `VAULT_PART_DRY_RUN=true` so the server logs candidate counts without deleting anything. Committed `ready` blobs are never auto-expired by the server.
+- **Incomplete restore guard:** On startup, the server refuses to create a fresh `vault.db` if `vault.header`, SQLite sidecars (`-wal`/`-shm`/`-journal`) or `blobs/` entries already exist, and `GET`/`PUT /api/v1/header` returns `409` if `vault.header` is missing alongside an occupied catalog.
 
 ## Backup and restore
 

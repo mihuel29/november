@@ -26,6 +26,42 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 
+private const val MAX_ERRORS = 5
+
+internal class AttemptStorageException : Exception()
+
+// The first byte of the existing encrypted record is also the durable reservation.
+// No PIN-dependent unwrap runs unless its slot was saved and read back. A crash
+// during the last slot is not evidence of a bad PIN: fail closed, never auto-wipe.
+internal fun countedUnwrap(
+    errors: Int, save: (Int) -> Unit, destroy: () -> Unit, unwrap: () -> ByteArray
+): ByteArray? {
+    if (errors !in 0 until MAX_ERRORS) throw AttemptStorageException()
+    fun persist(count: Int) {
+        try { save(count) } catch (_: Exception) { throw AttemptStorageException() }
+    }
+    persist(errors + 1)
+    val mk = try {
+        unwrap()
+    } catch (_: BadPaddingException) { // Inner AES-GCM authentication failure only.
+        if (errors + 1 == MAX_ERRORS) {
+            destroy()
+            return null
+        }
+        throw IllegalArgumentException("Padrão ou PIN incorreto.")
+    } catch (e: Exception) {
+        persist(errors)
+        throw e
+    }
+    try {
+        persist(0)
+        return mk
+    } catch (e: Exception) {
+        mk.fill(0)
+        throw e
+    }
+}
+
 /** Construct in onCreate, before STARTED. Only authenticate runs on the UI thread. */
 class Security(private val activity: FragmentActivity) {
     private companion object {
@@ -38,7 +74,6 @@ class Security(private val activity: FragmentActivity) {
         const val KEY = 32
         const val TOKEN = 64
         const val WRAPPED = IV + KEY + 16
-        const val MAX_ERRORS = 5
         val lock = Any() // Also serialize across activity recreation.
     }
 
@@ -64,6 +99,14 @@ class Security(private val activity: FragmentActivity) {
         success = null
         error = null
         if (message == null) ok?.invoke() else fail?.invoke(message)
+    }
+
+    fun abandonPrompt() {
+        if (success == null) return
+        // Drop captured PINs, but keep the slot occupied until the old result arrives.
+        success = {}
+        error = {}
+        if (Build.VERSION.SDK_INT >= 30) prompt.cancelAuthentication()
     }
 
     @Suppress("DEPRECATION")
@@ -159,12 +202,12 @@ class Security(private val activity: FragmentActivity) {
         check(state.readFully().contentEquals(encrypted)) { "Erro ao salvar dados locais." }
     }
 
-    fun store(pair: Pairing, pattern: String, pin: String, panic: String) = synchronized(lock) {
+    fun store(pair: Pairing, pattern: String, pin: String, panic: String, active: () -> Boolean) = synchronized(lock) {
+        check(active())
         check(!paired) { "Aparelho já pareado." }
         require(pattern.length in 4..9 && pattern.all { it in '1'..'9' } && pattern.toSet().size == pattern.length)
         require(pin != panic && listOf(pin, panic).all { s -> s.length in 6..12 && s.all { it in '0'..'9' } })
         require(pair.token.size == TOKEN && pair.mk.size == KEY)
-        check(dir.deleteRecursively() && dir.mkdirs()) { "Não foi possível preparar o espelho." }
         val random = SecureRandom()
         val salt = ByteArray(SALT).also(random::nextBytes)
         val panicSalt = ByteArray(SALT).also(random::nextBytes)
@@ -176,7 +219,19 @@ class Security(private val activity: FragmentActivity) {
         try {
             record.put(0.toByte()).put(salt).put(panicSalt).put(verifier).put(wrapped)
                 .put(pair.token).putInt(url.size).put(url).put(id)
-            persist(generateKey(), record.array())
+            check(active())
+            check(dir.deleteRecursively() && dir.mkdirs()) { "Não foi possível preparar o espelho." }
+            // We hold the process-wide credential lock and verified no pairing existed.
+            // Roll back only the new record if interrupted while persisting it.
+            try {
+                val hardware = generateKey()
+                check(active())
+                persist(hardware, record.array())
+                check(active())
+            } catch (e: Exception) {
+                destroy(null)
+                throw e
+            }
         } finally {
             verifier.fill(0)
             record.array().fill(0)
@@ -193,7 +248,8 @@ class Security(private val activity: FragmentActivity) {
         return Pairing(url, input.takeBytes(input.remaining()).decodeToString(), token, mk)
     }
 
-    fun unlock(pattern: String, pin: String): Pairing? = synchronized(lock) {
+    fun unlock(pattern: String, pin: String, active: () -> Boolean): Pairing? = synchronized(lock) {
+        check(active())
         val hardware = key()
         val record = open(hardware, state.readFully())
         try {
@@ -205,27 +261,24 @@ class Security(private val activity: FragmentActivity) {
             val panic = MessageDigest.isEqual(candidate, verifier)
             candidate.fill(0)
             verifier.fill(0)
+            check(active())
             if (panic) {
                 destroy(pairing(record, ByteArray(KEY)))
                 return@synchronized null
             }
             val wrapped = input.takeBytes(WRAPPED)
-            val mk = try {
-                withLocalKey(pattern, pin, salt) { open(it, wrapped) }
-            } catch (_: BadPaddingException) { // Includes AEADBadTagException; inner GCM only.
-                if (errors + 1 >= MAX_ERRORS) {
-                    destroy(pairing(record, ByteArray(KEY)))
-                    return@synchronized null
-                }
-                record[0] = (errors + 1).toByte()
-                persist(hardware, record)
-                throw IllegalArgumentException("Padrão ou PIN incorreto.")
-            }
-            try {
-                if (errors != 0) {
-                    record[0] = 0
+            val mk = withLocalKey(pattern, pin, salt) { local ->
+                check(active())
+                countedUnwrap(errors, { count ->
+                    record[0] = count.toByte()
                     persist(hardware, record)
+                }, { destroy(pairing(record, ByteArray(KEY))) }) {
+                    check(active())
+                    open(local, wrapped)
                 }
+            } ?: return@synchronized null
+            try {
+                check(active())
                 pairing(record, mk)
             } catch (e: Exception) {
                 mk.fill(0)

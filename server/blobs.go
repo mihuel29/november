@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,10 +22,10 @@ const (
 var blobIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func (s *server) blobs(m *http.ServeMux) {
-	m.HandleFunc("PUT /api/v1/blobs/{id}/chunks/{index}", s.putBlobChunk)
+	m.HandleFunc("PUT /api/v1/blobs/{id}/chunks/{index}", limited(12, s.putBlobChunk))
 	m.HandleFunc("POST /api/v1/blobs/{id}/commit", s.commitBlob)
 	m.HandleFunc("GET /api/v1/blobs/{id}", s.getBlob)
-	m.HandleFunc("POST /api/v1/blobs/purge", s.purgeBlobs)
+	m.HandleFunc("POST /api/v1/blobs/purge", s.webOnly(s.purgeBlobs))
 }
 
 func (s *server) blobPath(id string) string {
@@ -47,34 +48,31 @@ func (s *server) initBlobs() error {
 		return err
 	}
 	// A rename can survive a crash before the ready transaction, and a
-	// deletion tombstone can survive before unlink. Replay both idempotently.
-	rows, err := s.db.Query(`SELECT blob_id, state FROM blobs WHERE state != 'ready'`)
+	// deletion tombstone can survive before unlink. Replay both idempotently
+	// for files actually present on disk.
+	entries, err := os.ReadDir(s.blobPath(""))
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	pending := make(map[string]string)
-	for rows.Next() {
-		var id, state string
-		if err := rows.Scan(&id, &state); err != nil {
+	onDisk := make(map[string]struct{})
+	for _, entry := range entries {
+		id := strings.TrimSuffix(entry.Name(), ".part")
+		if blobIDPattern.MatchString(id) {
+			onDisk[id] = struct{}{}
+		}
+	}
+	for id := range onDisk {
+		var state string
+		err := s.db.QueryRow(`SELECT state FROM blobs WHERE blob_id=?`, id).Scan(&state)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		if !blobIDPattern.MatchString(id) {
-			return errors.New("invalid stored blob id")
-		}
-		pending[id] = state
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	// Release the sole SQLite connection before issuing further statements.
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	for id, state := range pending {
 		if state == "deleted" {
 			err = s.unlinkBlob(id)
-		} else {
+		} else if state == "uploading" {
 			_, err = s.finishRenamedBlob(id)
 		}
 		if err != nil {
@@ -126,6 +124,25 @@ func (s *server) finishRenamedBlob(id string) (bool, error) {
 	return true, tx.Commit()
 }
 
+func (s *server) beginUpload(id string) {
+	s.blobMu.Lock()
+	if s.uploading == nil {
+		s.uploading = make(map[string]int)
+	}
+	s.uploading[id]++
+	s.blobMu.Unlock()
+}
+
+func (s *server) endUpload(id string) {
+	s.blobMu.Lock()
+	if n := s.uploading[id]; n <= 1 {
+		delete(s.uploading, id)
+	} else {
+		s.uploading[id] = n - 1
+	}
+	s.blobMu.Unlock()
+}
+
 func (s *server) putBlobChunk(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	index, err := strconv.ParseUint(r.PathValue("index"), 10, 32)
@@ -133,6 +150,8 @@ func (s *server) putBlobChunk(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400)
 		return
 	}
+	s.beginUpload(id)
+	defer s.endUpload(id)
 	// Do not hold the storage lock while waiting for a network upload.
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, blobChunkSize))
 	var tooBig *http.MaxBytesError
@@ -332,7 +351,7 @@ func (s *server) purgeBlobs(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req, 1<<20) {
 		return
 	}
-	if req.IDs == nil {
+	if req.IDs == nil || len(req.IDs) > 500 {
 		fail(w, 400)
 		return
 	}

@@ -54,23 +54,29 @@ async function fixture(initial: VaultEvent[]) {
   const purges: string[][] = []
   let fail = true
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-    expect(init.signal).toBe(controller.signal)
-    expect(init.redirect).toBe('error')
     const path = new URL(url, 'https://vault.test')
     if (path.pathname === '/api/v1/blobs/purge') {
+      expect(init.signal).toBeDefined()
+      expect(init.signal?.aborted).toBe(controller.signal.aborted)
+      expect(init.redirect).toBe('error')
       purges.push(JSON.parse(String(init.body)).blob_ids)
       const status = fail ? 503 : 204
       fail = false
       return new Response(null, { status })
     }
+    expect(init.signal).toBe(controller.signal)
+    expect(init.redirect).toBe('error')
     expect(path.pathname).toBe('/api/v1/events')
     if (init.method === 'POST') {
       const { events } = JSON.parse(String(init.body))
+      const seqs: number[] = []
       for (const box of events) {
         expect(Object.keys(box).sort()).toEqual(['ciphertext_b64', 'event_id', 'nonce_b64'])
-        rows.push({ ...box, seq: rows.length + 1 })
+        const seq = rows.length + 1
+        rows.push({ ...box, seq })
+        seqs.push(seq)
       }
-      return Response.json({ seqs: [rows.length] })
+      return Response.json({ seqs })
     }
     const since = Number(path.searchParams.get('since'))
     expect(path.searchParams.get('limit')).toBe('500')
@@ -124,10 +130,12 @@ describe('VaultLog', () => {
       }),
       event('trash', 3, 'NODE_TRASH', 'dir'),
     ])
-    await expect(log.purge(['dir', 'keep'])).rejects.toThrow(/503/)
+    await log.purge(['dir', 'keep'])
+    expect(log.cleanupWarning).toContain('Limpeza pendente')
     expect([...log.items.keys()]).toEqual(['keep'])
     const reloaded = create()
     await reloaded.sync()
+    expect(reloaded.cleanupWarning).toBe('')
     await reloaded.sync()
     expect([...reloaded.items.keys()]).toEqual(['keep'])
     expect(purges).toEqual([
@@ -135,5 +143,72 @@ describe('VaultLog', () => {
       [blob, thumb],
     ])
     expect(rows).toHaveLength(8)
+  })
+
+  it('separa load de retryCleanup e alerta referências inválidas sem travar a sessão', async () => {
+    const valid = 'c'.repeat(32)
+    const { log, purges } = await fixture([
+      event('bad-purge', 2, 'NODE_PURGE', 'gone', { blob_ids: ['../secret', valid] }),
+    ])
+    await log.load()
+    expect(purges).toEqual([])
+    await log.retryCleanup()
+    expect(log.cleanupWarning).toContain('Limpeza pendente')
+    await log.retryCleanup()
+    expect(log.cleanupWarning).toContain('referências inválidas')
+    expect(purges).toEqual([[valid], [valid]])
+  })
+
+  it('rejeita confirmação inválida de POST /events sem aceitar ou purgar', async () => {
+    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+    const controller = new AbortController()
+    const cases: Array<() => Response> = [
+      () => new Response(null, { status: 204 }),
+      () => Response.json({ seqs: [1, 2] }),
+      () => Response.json({ seqs: [0] }),
+      () => Response.json({ seqs: [1, 1] }),
+    ]
+    for (const makeRes of cases) {
+      const calls: string[] = []
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        calls.push(`${init.method ?? 'GET'} ${url}`)
+        if (init.method === 'POST') return makeRes()
+        return Response.json({ events: [] })
+      })
+      const log = new VaultLog(key, controller.signal)
+      await expect(
+        log.publish('NODE_PURGE', { node_id: 'n1', blob_ids: ['a'.repeat(32)] }),
+      ).rejects.toThrow(/Confirmação de gravação inválida/)
+      expect(calls).toEqual(['POST /api/v1/events'])
+    }
+  })
+
+  it('diagnostica falha GCM com seq e event_id sem vazar plaintext', async () => {
+    const secretText = 'segredo-super-confidencial'
+    const id = '11223344-5566-4788-99aa-bbccddeeff00'
+    const { log, rows } = await fixture([event(id, 2, 'FOLDER_CREATE', 'f1', { name: secretText })])
+    const bytes = Uint8Array.from(atob(rows[0]!.ciphertext_b64), (c) => c.charCodeAt(0))
+    bytes[0] ^= 1
+    rows[0]!.ciphertext_b64 = btoa(String.fromCharCode(...bytes))
+    await expect(log.load()).rejects.toThrow(
+      `Evento inválido (seq 1, ${id}): falha de autenticação GCM. Sincronização interrompida.`,
+    )
+    await expect(log.load()).rejects.not.toThrow(secretText)
+  })
+
+  it('alerta relógio adiantado e recusa escrita ao atingir MAX_SAFE_INTEGER', async () => {
+    const ahead = Date.now() + 2 * 86_400_000
+    const { log } = await fixture([event('e1', ahead, 'FOLDER_CREATE', 'f1', { name: 'a' })])
+    await log.load()
+    expect(log.clockWarning).toContain('24 horas')
+
+    const { log: maxed } = await fixture([
+      event('e2', Number.MAX_SAFE_INTEGER, 'FOLDER_CREATE', 'f2', { name: 'b' }),
+    ])
+    await maxed.load()
+    expect(maxed.clockWarning).toContain('Limite do relógio')
+    await expect(maxed.publish('FOLDER_CREATE', { node_id: 'f3', name: 'c' })).rejects.toThrow(
+      /Limite do relógio/,
+    )
   })
 })

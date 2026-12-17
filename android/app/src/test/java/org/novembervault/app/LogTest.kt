@@ -141,7 +141,9 @@ class LogTest {
         repeat(501) { folder(it.toString()) }
         val log = log()
         rows[1].put("event_id", "wrong")
-        assertThrows(IllegalArgumentException::class.java) { log.sync() }
+        val err = assertThrows(LogDiagnosticException::class.java) { log.sync() }
+        assertTrue(err.message!!.contains("seq 4"))
+        assertFalse(err.message!!.contains("mesmo"))
         assertTrue(log.items.isEmpty())
         rows[1].put("event_id", "1")
         log.sync()
@@ -151,7 +153,7 @@ class LogTest {
         assertEquals(listOf(0L, 0L, 1000L, 1002L), cursors)
     }
 
-    @Test fun recursivePurgeRetriesOnlyCleanupAndProtectsLiveReferencesAndPaths() {
+    @Test fun recursivePurgeCleansLocalMirrorAndProtectsLiveReferencesAndPaths() {
         val blob = "a".repeat(32)
         val thumb = "b".repeat(32)
         val shared = "c".repeat(32)
@@ -167,18 +169,44 @@ class LogTest {
         event("past", 3, "NODE_PURGE", "old", "blob_ids" to JSONArray(listOf(shared, "../sentinel")))
         event("trash", 4, "NODE_TRASH", "dir")
         val log = log()
-        failPurge = true
-        assertThrows(IOException::class.java) { log.purge(listOf("dir", "keep")) }
+        log.purge(listOf("dir", "keep"))
         assertEquals(setOf("keep"), log.items.keys)
         assertTrue(files.none { it.exists() })
         assertTrue(sentinel.exists() && keep.exists())
+        assertTrue(purges.isEmpty())
         log.close()
-        failPurge = false
         val reloaded = log()
         reloaded.sync()
-        reloaded.sync()
         assertEquals(setOf("keep"), reloaded.items.keys)
-        assertEquals(listOf(listOf(blob, thumb), listOf(blob, thumb)), purges)
+        assertTrue(purges.isEmpty())
         assertEquals(9, rows.size)
+    }
+
+    @Test fun invalidAckBlocksWritesUntilSyncAndClockGuardsWork() {
+        val badAckLog = VaultLog(temp.newFolder(), mk) { path, method, _ ->
+            if (method == "POST" && path == "events") JSONObject().put("seqs", JSONArray())
+            else JSONObject().put("events", JSONArray())
+        }
+        assertThrows(LogDiagnosticException::class.java) {
+            badAckLog.publish("FOLDER_CREATE", JSONObject().put("node_id", "f1").put("name", "ok"))
+        }
+        assertTrue(badAckLog.writeBlocked)
+        assertThrows(LogDiagnosticException::class.java) {
+            badAckLog.publish("FOLDER_CREATE", JSONObject().put("node_id", "f2").put("name", "ok2"))
+        }
+        badAckLog.sync()
+        assertFalse(badAckLog.writeBlocked)
+
+        event("ahead", System.currentTimeMillis() + 2 * 86_400_000L, "FOLDER_CREATE", "a1", "name" to "futuro")
+        val aheadLog = log(temp.newFolder()).apply { sync() }
+        assertTrue(aheadLog.clockAhead)
+        assertFalse(aheadLog.writeBlocked)
+
+        event("max", 9007199254740991L, "FOLDER_CREATE", "m1", "name" to "teto")
+        val maxLog = log(temp.newFolder()).apply { sync() }
+        assertTrue(maxLog.writeBlocked)
+        assertThrows(LogDiagnosticException::class.java) {
+            maxLog.publish("FOLDER_CREATE", JSONObject().put("node_id", "m2").put("name", "x"))
+        }
     }
 }

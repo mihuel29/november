@@ -2,6 +2,8 @@ package org.novembervault.app
 
 import android.security.NetworkSecurityPolicy
 import okhttp3.Call
+import okhttp3.Dns
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -9,9 +11,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONException
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.Closeable
 import java.io.IOException
+import java.net.InetAddress
 import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
@@ -20,23 +25,51 @@ private val devicePattern = Regex("dev_[0-9a-f]{32}")
 private val blobPattern = Regex("[0-9a-f]{32}")
 private val tokenPattern = Regex("[0-9a-f]{64}")
 private val apiPath = Regex("""[a-zA-Z0-9_/-]+(?:\?[a-zA-Z0-9_=&-]+)?""")
-private val privateOrigin = Regex("""https?://([0-9]{1,3}(?:\.[0-9]{1,3}){3})(?::([1-9][0-9]{0,4}))?""")
+private val privateOrigin = Regex("""https?://([a-zA-Z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?""")
+private val dnsLabel = Regex("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+private val topLabel = Regex("[a-zA-Z]{1,63}")
+private val commitPath = Regex("blobs/[0-9a-f]{32}/commit")
+
+private fun lanAddress(first: Int, second: Int, https: Boolean) =
+    first == 10 || first == 172 && second in 16..31 || first == 192 && second == 168 ||
+        https && first == 100 && second in 64..127
+
+// Filter the actual socket candidates on every lookup, not a separate preflight lookup.
+// TLS still authenticates the original hostname. HTTP only permits RFC1918 literals below.
+internal class LanDns(private val resolver: Dns = Dns.SYSTEM) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val allowed = resolver.lookup(hostname).filter {
+            val ip = it.address
+            ip.size == 4 && lanAddress(ip[0].toInt() and 255, ip[1].toInt() and 255, https = true)
+        }
+        if (allowed.isEmpty()) throw UnknownHostException("Nenhum endereço LAN permitido.")
+        return allowed
+    }
+}
 
 // Check the literal input before any URL parser can normalize aliases, paths or userinfo.
 private fun lanOrigin(value: String): String {
     val origin = value.removeSuffix("/")
     val match = requireNotNull(privateOrigin.matchEntire(origin))
-    val ip = match.groupValues[1].split('.').map {
-        val n = it.toInt()
-        require(n <= 255 && n.toString() == it)
-        n
+    val host = match.groupValues[1]
+    val labels = host.split('.')
+    val https = origin.startsWith("https:")
+    if (topLabel.matches(labels.last())) {
+        require(https && labels.size >= 2 && labels.all { dnsLabel.matches(it) })
+    } else {
+        require(labels.size == 4)
+        val ip = labels.map {
+            val n = it.toInt()
+            require(n in 0..255 && n.toString() == it)
+            n
+        }
+        require(lanAddress(ip[0], ip[1], https))
     }
-    require(ip[0] == 10 || ip[0] == 172 && ip[1] in 16..31 || ip[0] == 192 && ip[1] == 168)
     match.groups[2]?.let { require(it.value.toInt() <= 65535) }
-    if (origin.startsWith("http:")) {
+    if (!https) {
         // Only a host explicitly allowed by this build's network security XML.
         require(match.groupValues[2] == "8480")
-        require(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(match.groupValues[1]))
+        require(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host))
     }
     return origin
 }
@@ -82,9 +115,11 @@ class ApiException(val status: Int) : IOException(
     if (status == 0) "Falha de conexão ou resposta inválida." else "Falha na API (HTTP $status)."
 )
 
-class VaultApi(private val pair: Pairing) : Closeable {
+class VaultApi internal constructor(private val pair: Pairing, interceptor: Interceptor? = null) : Closeable {
     private val base = lanOrigin(pair.url) + "/api/v1/"
     private val client = OkHttpClient.Builder()
+        .dns(LanDns())
+        .apply { if (interceptor != null) addInterceptor(interceptor) }
         .proxy(Proxy.NO_PROXY)
         .followRedirects(false)
         .followSslRedirects(false)
@@ -139,8 +174,22 @@ class VaultApi(private val pair: Pairing) : Closeable {
         require(method == "GET" || method == "POST" || method == "PUT")
         val payload = body?.toString()?.toRequestBody("application/json".toMediaType())
         return execute(request(path).method(method, payload)) {
-            // A page can include up to 500 base64-encoded 64 KiB events.
-            if (it.code == 204) JSONObject() else JSONObject(it.bytes(48 * 1024 * 1024).toString(Charsets.UTF_8))
+            if (method == "POST" && commitPath.matches(path)) {
+                if (it.code != 204) throw ApiException(0)
+                return@execute JSONObject()
+            }
+            if (it.code != 200) throw ApiException(0)
+            // A full page can include up to 500 base64-encoded 64 KiB events.
+            val limit = if (path.startsWith("events?") && path != "events?since=0&limit=1") 48 * 1024 * 1024 else 128 * 1024
+            val bytes = it.bytes(limit)
+            val tokener = try {
+                JSONTokener(bytes.decodeToString(throwOnInvalidSequence = true))
+            } finally {
+                bytes.fill(0)
+            }
+            val result = JSONObject(tokener)
+            if (tokener.nextClean() != '\u0000') throw ApiException(0)
+            result
         }
     }
 
@@ -171,9 +220,31 @@ class VaultApi(private val pair: Pairing) : Closeable {
         }
     }
 
-    fun check() {
-        if (json("health").opt("status") != "ok") throw ApiException(0)
-        if (json("events?since=0&limit=1").optJSONArray("events") == null) throw ApiException(0)
+    /** True only if an existing event authenticated the MK. An empty vault has no proof. */
+    fun check(): Boolean {
+        val me = json("devices/me")
+        if (me.opt("device_id") != pair.deviceId || me.opt("status") != "pending") throw ApiException(0)
+        val events = json("events?since=0&limit=1").optJSONArray("events") ?: throw ApiException(0)
+        if (events.length() == 0) return false
+        if (events.length() != 1) throw ApiException(0)
+        verifyPairingEvent(events.optJSONObject(0) ?: throw ApiException(0), pair.mk)
+        return true
+    }
+
+    /** The one-time invite must never be persisted as the device's credential. */
+    fun activate() {
+        val reply = json("devices/activate", "POST", JSONObject())
+        val token = reply.opt("device_token") as? String ?: throw ApiException(0)
+        if (reply.opt("device_id") != pair.deviceId || !tokenPattern.matches(token)) throw ApiException(0)
+        val replacement = token.toByteArray(Charsets.US_ASCII)
+        try {
+            synchronized(active) {
+                if (closed || replacement.contentEquals(pair.token)) throw ApiException(0)
+                replacement.copyInto(pair.token)
+            }
+        } finally {
+            replacement.fill(0)
+        }
     }
 
     fun revoke() {

@@ -166,6 +166,7 @@ export function Home({ s, lock, minutes, timeout }: Props) {
     }
   }
   useEffect(() => {
+    void log.retryCleanup().then(refresh).catch(report)
     const sync = () => {
       if (!document.hidden) void log.sync().then(refresh).catch(report)
     }
@@ -396,6 +397,8 @@ export function Home({ s, lock, minutes, timeout }: Props) {
             </button>
           )}
           {!mode && alert}
+          {log.cleanupWarning && <p className="notice" role="status">{log.cleanupWarning}</p>}
+          {log.clockWarning && <p className="notice" role="status">{log.clockWarning}</p>}
           {!!folders.length && (
             <>
               <h3>

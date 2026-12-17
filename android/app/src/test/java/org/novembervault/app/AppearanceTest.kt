@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -68,6 +69,11 @@ class AppearanceTest {
         ui.onNodeWithText("Proteger e sincronizar").performScrollTo().assertIsDisplayed().assertIsEnabled()
     }
 
+    @Test fun setupEmptyVaultDisplaysWarning() {
+        show { Gate(false, true, false, "", { _, _ -> }, {}, { _, _, _ -> }, emptyVault = true) }
+        ui.onNodeWithText("Cofre vazio", substring = true).assertIsDisplayed()
+    }
+
     @Test fun preferencesAndConfirmation() {
         show { Preferences("https://192.168.1.10", "dev_teste", 15, {}, {}, {}, {}) }
         assertReadable("Preferências", "settings")
@@ -87,7 +93,7 @@ class AppearanceTest {
                 var folder by remember { mutableStateOf("root") }
                 var trash by remember { mutableStateOf(false) }
                 Gallery(items, media, true, folder, trash, { folder = it }, { trash = it },
-                    { _, _ -> }, {}, {}, {}, {}, {}, {}, {})
+                    { _, _ -> }, {}, { _, _ -> }, {}, {}, {}, {}, {})
             }
             assertReadable("Viagens", "gallery")
             ui.onNodeWithText("Nova pasta").assertIsNotEnabled()
@@ -95,6 +101,24 @@ class AppearanceTest {
             ui.onNodeWithText("Fotos").assertIsDisplayed()
             ui.onNodeWithContentDescription("Voltar").performClick()
             ui.onNodeWithText("Fotos").assertDoesNotExist()
+        } finally { media.close() }
+    }
+
+    @Test fun importButtonOffersGalleryAndFilePicker() {
+        val pair = Pairing("https://192.168.1.10", "dev_teste", ByteArray(64), ByteArray(32))
+        val api = VaultApi(pair).also { it.close() }
+        val media = VaultMedia(ui.activity, ui.activity.noBackupFilesDir, api, pair.mk)
+        val calls = mutableListOf<Pair<String, ImportSource>>()
+        try {
+            show {
+                Gallery(emptyMap(), media, false, "root", false, {}, {},
+                    { _, _ -> }, {}, { parent, source -> calls.add(parent to source) }, {}, {}, {}, {}, {})
+            }
+            ui.onNodeWithText(" Importar").performClick()
+            ui.onNodeWithText("Fotos e vídeos (Galeria)").assertIsDisplayed().performClick()
+            ui.onNodeWithText(" Importar").performClick()
+            ui.onNodeWithText("Outros arquivos").assertIsDisplayed().performClick()
+            assertEquals(listOf("root" to ImportSource.MEDIA, "root" to ImportSource.FILES), calls)
         } finally { media.close() }
     }
 

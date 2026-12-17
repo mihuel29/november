@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { X, ShieldCheck } from 'lucide-react'
 import { b64 } from './crypto'
-import { request, message, type Session } from './session'
+import { request, message, validateLanOrigin, type Session } from './session'
 import QRCode from 'qrcode'
 
 export function Brand() {
@@ -21,6 +21,7 @@ export function Brand() {
   )
 }
 export function Passwords({ create }: { create: boolean }) {
+  const [nonNfc, setNonNfc] = useState(false)
   return (
     <>
       <label>
@@ -32,8 +33,15 @@ export function Passwords({ create }: { create: boolean }) {
           required
           autoComplete="off"
           placeholder={create ? 'Mínimo de 12 caracteres' : 'Digite sua senha'}
+          onChange={create ? (e) => setNonNfc(e.target.value !== e.target.value.normalize('NFC')) : undefined}
         />
       </label>
+      {create && nonNfc && (
+        <p className="notice" role="status">
+          Aviso: esta senha possui caracteres fora da forma Unicode NFC. O cofre usa os bytes UTF-8 exatos
+          digitados, o que pode divergir entre teclados ou sistemas.
+        </p>
+      )}
       {create && (
         <label>
           Confirmar senha
@@ -80,23 +88,29 @@ export function Modal({
     </dialog>
   )
 }
-function lan(value: string) {
-  const url = new URL(value)
-  if (
-    !['http:', 'https:'].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    url.pathname !== '/' ||
-    url.search ||
-    url.hash
-  )
-    throw Error('Use apenas a origem LAN, com protocolo e porta.')
-  return url.origin
+type DeviceStatus = 'active' | 'pending' | 'expired' | 'revoked'
+type Device = {
+  device_id: string
+  label: string
+  created_at: number
+  revoked_at: number | null
+  expires_at: number | null
+  status: DeviceStatus
 }
+const statusLabels: Record<DeviceStatus, string> = {
+  active: 'Ativo',
+  pending: 'Pendente',
+  expired: 'Expirado',
+  revoked: 'Revogado',
+}
+
 export function Pair({ s }: { s: Session }) {
   const canvas = useRef<HTMLCanvasElement>(null),
     [id, setId] = useState(''),
     [seconds, tick] = useState(0),
+    [inviteExpires, setInviteExpires] = useState(0),
+    [devices, setDevices] = useState<Device[]>([]),
+    [loadingList, setLoadingList] = useState(false),
     [notice, say] = useState(''),
     [busy, work] = useState(false),
     alive = useRef(true)
@@ -106,14 +120,28 @@ export function Pair({ s }: { s: Session }) {
     if (canvas.current) canvas.current.width = 0
     tick(0)
   }
+  const loadDevices = useCallback(async () => {
+    setLoadingList(true)
+    try {
+      const r = await request('devices', s.signal)
+      const data = await r.json()
+      if (!alive.current) return
+      setDevices(Array.isArray(data?.devices) ? data.devices : [])
+    } catch (e) {
+      if (alive.current && !s.signal.aborted) say(message(e))
+    } finally {
+      if (alive.current) setLoadingList(false)
+    }
+  }, [s])
   useEffect(() => {
+    alive.current = true
     const el = canvas.current!
     const timer = setInterval(() => {
       if (expires.current) {
         const n = Math.ceil((expires.current - Date.now()) / 1000)
         if (n <= 0) {
           clear()
-          say('QR expirado. Revogue o dispositivo se não concluiu o pareamento.')
+          say('QR expirado da tela. O convite no servidor expira automaticamente ou pode ser revogado abaixo.')
         } else tick(n)
       }
     }, 250)
@@ -123,11 +151,12 @@ export function Pair({ s }: { s: Session }) {
       clearInterval(timer)
     }
     s.signal.addEventListener('abort', wipe)
+    void loadDevices()
     return () => {
       wipe()
       s.signal.removeEventListener('abort', wipe)
     }
-  }, [s])
+  }, [s, loadDevices])
   async function run(fn: () => Promise<void>) {
     work(true)
     say('')
@@ -139,6 +168,17 @@ export function Pair({ s }: { s: Session }) {
       work(false)
     }
   }
+  async function revokeDevice(deviceId: string) {
+    if (!/^dev_[a-f0-9]{32}$/.test(deviceId)) throw Error('ID inválido.')
+    await request('devices/' + deviceId, s.signal, 'DELETE')
+    if (deviceId === id) {
+      clear()
+      setId('')
+      setInviteExpires(0)
+    }
+    await loadDevices()
+    say('Acesso revogado.')
+  }
   return (
     <>
       <form
@@ -147,9 +187,9 @@ export function Pair({ s }: { s: Session }) {
           e.preventDefault()
           const values = new FormData(e.currentTarget)
           void run(async () => {
-            const lan_url = lan(String(values.get('lan')))
+            const lan_url = validateLanOrigin(String(values.get('lan')))
             const r = await request('devices', s.signal, 'POST', { label: values.get('label') })
-            const { device_id, device_token } = await r.json()
+            const { device_id, device_token, expires_at } = await r.json()
             if (!alive.current) {
               await request('devices/' + device_id, s.signal, 'DELETE')
               return
@@ -163,8 +203,13 @@ export function Pair({ s }: { s: Session }) {
               errorCorrectionLevel: 'M',
             })
             if (!alive.current) return
-            expires.current = Date.now() + 120000
-            tick(120)
+            const now = Date.now()
+            const serverExpiry = typeof expires_at === 'number' ? expires_at : now + 600000
+            const displayMs = Math.min(120000, Math.max(0, serverExpiry - now))
+            expires.current = now + displayMs
+            setInviteExpires(serverExpiry)
+            tick(Math.ceil(displayMs / 1000))
+            void loadDevices()
           })
         }}
       >
@@ -186,20 +231,63 @@ export function Pair({ s }: { s: Session }) {
         <p>
           Leia em até {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')} · Não tire capturas
           de tela.
+          {inviteExpires > 0 && (
+            <>
+              <br />
+              Convite válido no servidor até{' '}
+              {new Date(inviteExpires).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.
+            </>
+          )}
         </p>
         <button onClick={clear}>Ocultar QR</button>
       </section>
       <hr />
+      <div className="deviceHead">
+        <h3>Dispositivos pareados</h3>
+        <button type="button" disabled={busy || loadingList} onClick={() => void loadDevices()}>
+          {loadingList ? 'Atualizando…' : 'Atualizar'}
+        </button>
+      </div>
+      {devices.length ? (
+        <ul className="deviceList">
+          {devices.map((d) => (
+            <li key={d.device_id} className="deviceRow">
+              <div className="deviceMeta">
+                <div className="deviceTitle">
+                  <strong>{d.label}</strong>
+                  <span className={`badge ${d.status}`}>{statusLabels[d.status] ?? d.status}</span>
+                </div>
+                <code>{d.device_id}</code>
+                <small>
+                  Criado em {new Date(d.created_at).toLocaleString()}
+                  {d.status === 'pending' && d.expires_at
+                    ? ` · Expira às ${new Date(d.expires_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                    : d.revoked_at
+                      ? ` · Revogado em ${new Date(d.revoked_at).toLocaleString()}`
+                      : ''}
+                </small>
+              </div>
+              {(d.status === 'active' || d.status === 'pending') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="danger"
+                  onClick={() => void run(() => revokeDevice(d.device_id))}
+                >
+                  Revogar
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>{loadingList ? 'Carregando dispositivos…' : 'Nenhum dispositivo registrado.'}</p>
+      )}
+      <hr />
       <form
         onSubmit={(e) => {
           e.preventDefault()
-          void run(async () => {
-            if (!/^dev_[a-f0-9]{32}$/.test(id)) throw Error('ID inválido.')
-            await request('devices/' + id, s.signal, 'DELETE')
-            clear()
-            setId('')
-            say('Acesso revogado.')
-          })
+          void run(() => revokeDevice(id))
         }}
       >
         <label>

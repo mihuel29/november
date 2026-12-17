@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -51,6 +50,8 @@ type cfVerifier struct {
 	keys        map[string]*rsa.PublicKey
 	expires     time.Time
 	nextRefresh time.Time
+	refreshing  bool
+	refreshDone chan struct{}
 }
 
 var teamDomain = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$`)
@@ -116,22 +117,50 @@ func (v *cfVerifier) fetchKeys(ctx context.Context) map[string]*rsa.PublicKey {
 
 func (v *cfVerifier) key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	now := time.Now()
-	if key := v.keys[kid]; key != nil && now.Before(v.expires) {
-		return key, nil
-	}
-	// Coalesce concurrent misses and bound JWKS requests even on failure or invented kids.
-	if !now.Before(v.nextRefresh) {
-		v.nextRefresh = now.Add(time.Minute)
-		if keys := v.fetchKeys(context.WithoutCancel(ctx)); len(keys) != 0 {
-			v.keys, v.expires = keys, now.Add(time.Hour)
-			if key := keys[kid]; key != nil {
-				return key, nil
+	for {
+		now := time.Now()
+		if key := v.keys[kid]; key != nil && now.Before(v.expires) {
+			v.mu.Unlock()
+			return key, nil
+		}
+		if v.refreshing {
+			ch := v.refreshDone
+			v.mu.Unlock()
+			select {
+			case <-ch:
+				v.mu.Lock()
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		}
+		// Coalesce concurrent misses and bound JWKS requests even on failure or invented kids.
+		if now.Before(v.nextRefresh) {
+			v.mu.Unlock()
+			return nil, errors.New("no current Cloudflare signing key")
+		}
+		v.refreshing = true
+		v.nextRefresh = now.Add(time.Minute)
+		ch := make(chan struct{})
+		v.refreshDone = ch
+		v.mu.Unlock()
+
+		keys := v.fetchKeys(context.WithoutCancel(ctx))
+
+		v.mu.Lock()
+		if len(keys) != 0 {
+			v.keys, v.expires = keys, time.Now().Add(time.Hour)
+		}
+		v.refreshing = false
+		close(ch)
+		key := v.keys[kid]
+		valid := key != nil && time.Now().Before(v.expires)
+		v.mu.Unlock()
+		if valid {
+			return key, nil
+		}
+		return nil, errors.New("no current Cloudflare signing key")
 	}
-	return nil, errors.New("no current Cloudflare signing key")
 }
 
 func (v *cfVerifier) valid(ctx context.Context, assertion string) bool {
@@ -150,9 +179,18 @@ func (v *cfVerifier) valid(ctx context.Context, assertion string) bool {
 
 type deviceContextKey struct{}
 
+type deviceCredential struct {
+	id, hash string
+	pending  bool
+}
+
+func requestDevice(r *http.Request) deviceCredential {
+	device, _ := r.Context().Value(deviceContextKey{}).(deviceCredential)
+	return device
+}
+
 func deviceID(r *http.Request) string {
-	id, _ := r.Context().Value(deviceContextKey{}).(string)
-	return id
+	return requestDevice(r).id
 }
 
 func tokenHash(token string) string {
@@ -160,23 +198,34 @@ func tokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// The personal vault has few devices. Compare every active digest rather
+// A pre-pairing-protocol server ignores expires_at. It must not recognize a
+// pending QR credential as an active token if the installation is downgraded.
+func pendingTokenHash(token string) string {
+	return tokenHash("november-pending:" + token)
+}
+
+// The personal vault has few devices. Compare every eligible digest rather
 // than relying on SQLite's variable-time string comparison.
-func (s *server) matchDevice(ctx context.Context, token string) (string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT device_id,token_hash FROM devices WHERE revoked_at IS NULL`)
+func (s *server) matchDevice(ctx context.Context, token string) (deviceCredential, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT device_id,token_hash,expires_at IS NOT NULL
+		FROM devices WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > `+deviceNowMS+`)`)
 	if err != nil {
-		return "", err
+		return deviceCredential{}, err
 	}
 	defer rows.Close()
-	digest := []byte(tokenHash(token))
-	var match string
+	active, pending := []byte(tokenHash(token)), []byte(pendingTokenHash(token))
+	var match deviceCredential
 	for rows.Next() {
-		var id, stored string
-		if err := rows.Scan(&id, &stored); err != nil {
-			return "", err
+		var device deviceCredential
+		if err := rows.Scan(&device.id, &device.hash, &device.pending); err != nil {
+			return deviceCredential{}, err
 		}
-		if subtle.ConstantTimeCompare(digest, []byte(stored)) == 1 {
-			match = id
+		digest := active
+		if device.pending {
+			digest = pending
+		}
+		if subtle.ConstantTimeCompare(digest, []byte(device.hash)) == 1 {
+			match = device
 		}
 	}
 	return match, rows.Err()
@@ -206,72 +255,24 @@ func (s *server) auth(next http.Handler) http.Handler {
 				fail(w, http.StatusUnauthorized)
 				return
 			}
-			id, err := s.matchDevice(r.Context(), token)
+			device, err := s.matchDevice(r.Context(), token)
 			if err != nil {
 				fail(w, http.StatusInternalServerError)
 				return
 			}
-			if id == "" {
+			if device.id == "" {
 				fail(w, http.StatusUnauthorized)
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), deviceContextKey{}, id))
+			if device.pending && !pendingAllowed(r, device.id) {
+				fail(w, http.StatusForbidden)
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), deviceContextKey{}, device))
 		} else if !s.webAuthorized(r) {
 			fail(w, http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r)
-	})
-}
-
-func (s *server) devices(m *http.ServeMux) {
-	m.HandleFunc("POST /api/v1/devices", func(w http.ResponseWriter, r *http.Request) {
-		if deviceID(r) != "" {
-			fail(w, http.StatusForbidden)
-			return
-		}
-		var input struct {
-			Label string `json:"label"`
-		}
-		if !decode(w, r, &input, 4096) {
-			return
-		}
-		label := strings.TrimSpace(input.Label)
-		if label == "" || len(label) > 128 {
-			fail(w, http.StatusBadRequest)
-			return
-		}
-		var buf [48]byte
-		if _, err := rand.Read(buf[:]); err != nil {
-			fail(w, http.StatusInternalServerError)
-			return
-		}
-		id, token := "dev_"+hex.EncodeToString(buf[:16]), hex.EncodeToString(buf[16:])
-		_, err := s.db.ExecContext(r.Context(), `INSERT INTO devices(device_id,label,token_hash,created_at) VALUES(?,?,?,?)`, id, label, tokenHash(token), time.Now().UnixMilli())
-		if err != nil {
-			fail(w, http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		respond(w, http.StatusCreated, map[string]string{"device_id": id, "device_token": token})
-	})
-	m.HandleFunc("DELETE /api/v1/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		if self := deviceID(r); self != "" && self != id {
-			fail(w, http.StatusForbidden)
-			return
-		}
-		result, err := s.db.ExecContext(r.Context(), `UPDATE devices SET revoked_at=COALESCE(revoked_at,?) WHERE device_id=?`, time.Now().UnixMilli(), id)
-		if err != nil {
-			fail(w, http.StatusInternalServerError)
-			return
-		}
-		if n, err := result.RowsAffected(); err != nil {
-			fail(w, http.StatusInternalServerError)
-		} else if n == 0 {
-			fail(w, http.StatusNotFound)
-		} else {
-			w.WriteHeader(http.StatusNoContent)
-		}
 	})
 }

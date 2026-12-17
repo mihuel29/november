@@ -38,11 +38,14 @@ private const val ROOT = "root"
 private const val DAY = 86_400_000L
 private const val RETENTION = 30 * DAY
 
+enum class ImportSource { MEDIA, FILES }
+
 private sealed interface GalleryDialog {
     data class Name(val item: Item?) : GalleryDialog
     data class Move(val item: Item) : GalleryDialog
     data class Actions(val item: Item) : GalleryDialog
     data class Purge(val title: String, val targets: List<Item>) : GalleryDialog
+    data object Import : GalleryDialog
 }
 
 // Only a complete chain of live folders is navigable or a valid move destination.
@@ -71,7 +74,7 @@ fun Gallery(
     setTrash: (Boolean) -> Unit,
     onPublish: (String, JSONObject) -> Unit,
     onPurge: (List<String>) -> Unit,
-    onImport: (String) -> Unit,
+    onImport: (String, ImportSource) -> Unit,
     onExport: (Item) -> Unit,
     onView: (Item) -> Unit,
     onSettings: () -> Unit,
@@ -194,7 +197,7 @@ fun Gallery(
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(onClick = { dialog = GalleryDialog.Name(null) }, enabled = !busy,
                         modifier = Modifier.weight(1f), contentPadding = PaddingValues(8.dp)) { Text("Nova pasta") }
-                    Button(onClick = { onImport(parent) }, enabled = !busy, modifier = Modifier.weight(1f),
+                    Button(onClick = { dialog = GalleryDialog.Import }, enabled = !busy, modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(8.dp)) {
                         Icon(Icons.Default.Add, null)
                         Text(" Importar")
@@ -275,6 +278,21 @@ fun Gallery(
                         onPurge(open.targets.map { it.id })
                     }) { Text("Excluir definitivamente") }
                 })
+            is GalleryDialog.Import -> AlertDialog(
+                onDismissRequest = dismiss,
+                title = { Text("Importar") },
+                text = {
+                    Column {
+                        TextButton(enabled = !busy, onClick = { dismiss(); onImport(parent, ImportSource.MEDIA) }) {
+                            Text("Fotos e vídeos (Galeria)")
+                        }
+                        TextButton(enabled = !busy, onClick = { dismiss(); onImport(parent, ImportSource.FILES) }) {
+                            Text("Outros arquivos")
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = dismiss) { Text("Cancelar") } },
+            )
         }
     }
 }

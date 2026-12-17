@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Download, FileText, Film, ImageIcon, Play } from 'lucide-react'
 import { blobKey, decryptChunk, ENC } from './crypto'
 import type { Item } from './log'
-import { readBlob, videoURL } from './stream'
+import { readBlob, readRecord, videoURL } from './stream'
 import { message, request, type Session } from './session'
 
 export function size(n = 0) {
@@ -80,8 +80,11 @@ export function Thumb({ s, i }: { s: Session; i: Item }) {
         void (async () => {
           const key = await blobKey(s.mk, id)
           const r = await request('blobs/' + id, signal)
-          if (Number(r.headers.get('Content-Length')) > ENC) throw Error('Miniatura inválida')
-          const bytes = await decryptChunk(key, id, 0, true, new Uint8Array(await r.arrayBuffer()))
+          if (r.status !== 200) {
+            await r.body?.cancel()
+            throw Error('Miniatura inválida')
+          }
+          const bytes = await decryptChunk(key, id, 0, true, await readRecord(r, ENC))
           signal.throwIfAborted()
           url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }))
           show(url)

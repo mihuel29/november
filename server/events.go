@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -22,9 +24,33 @@ type record struct {
 	Created int64  `json:"created_at"`
 }
 
+// A byte cap alone still allows millions of tiny array elements. Stop before
+// allocating a slice for the rest of an oversized batch.
+type eventBatch []encryptedEvent
+
+func (batch *eventBatch) UnmarshalJSON(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if token, err := d.Token(); err != nil || token != json.Delim('[') {
+		return errors.New("expected events array")
+	}
+	for d.More() {
+		if len(*batch) >= 500 {
+			return errors.New("event batch too large")
+		}
+		var e encryptedEvent
+		if err := d.Decode(&e); err != nil {
+			return err
+		}
+		*batch = append(*batch, e)
+	}
+	_, err := d.Token()
+	return err
+}
+
 func (s *server) appendEvents(w http.ResponseWriter, r *http.Request) {
 	var batch struct {
-		Events []encryptedEvent `json:"events"`
+		Events eventBatch `json:"events"`
 	}
 	if !decode(w, r, &batch, 8<<20) {
 		return

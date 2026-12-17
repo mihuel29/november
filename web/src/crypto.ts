@@ -80,7 +80,7 @@ export async function wrap(mk: Bytes, password: string): Promise<Header> {
   }
 }
 
-export async function unwrap(header: Header, password: string): Promise<Bytes> {
+export function validateHeader(header: Header): void {
   const { kdf, wrap } = header
   // Never let an untrusted header control the work factor or memory use.
   check(
@@ -91,8 +91,12 @@ export async function unwrap(header: Header, password: string): Promise<Bytes> {
       kdf.p === 1 &&
       wrap.alg === 'aes-256-gcm',
   )
-  check(unb64(wrap.nonce_b64).length === 12 && unb64(wrap.ciphertext_b64).length === 48)
-  return open(await passwordKey(password, unb64(kdf.salt_b64)), wrap)
+  check(unb64(kdf.salt_b64).length === 16 && unb64(wrap.nonce_b64).length === 12 && unb64(wrap.ciphertext_b64).length === 48)
+}
+
+export async function unwrap(header: Header, password: string): Promise<Bytes> {
+  validateHeader(header)
+  return open(await passwordKey(password, unb64(header.kdf.salt_b64)), header.wrap)
 }
 
 async function subkey(mk: Bytes, salt: Bytes, info: string): Promise<CryptoKey> {

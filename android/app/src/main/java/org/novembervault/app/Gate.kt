@@ -117,7 +117,8 @@ private fun Scanner(read: (String) -> Unit) {
 
 @Composable
 fun Gate(paired: Boolean, setup: Boolean, busy: Boolean, error: String,
-         scan: (String,String?) -> Unit, reset: () -> Unit, authenticate: (String,String,String) -> Unit) {
+         scan: (String,String?) -> Unit, reset: () -> Unit, authenticate: (String,String,String) -> Unit,
+         emptyVault: Boolean = false) {
     var scanning by remember { mutableStateOf(false) }
     var denied by remember { mutableStateOf(false) }
     var custom by remember { mutableStateOf(false) }
@@ -154,6 +155,17 @@ fun Gate(paired: Boolean, setup: Boolean, busy: Boolean, error: String,
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             } else if (paired || setup) {
                 if (setup) BackHandler { reset() }
+                if (setup && emptyVault) Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.surfaceVariant,
+                    border = BorderStroke(1.dp, palette.outlineVariant)
+                ) {
+                    Text(
+                        "Cofre vazio: ainda não há eventos para validar a chave mestra. Confirme que o QR foi gerado na sua sessão Web antes de continuar.",
+                        Modifier.fillMaxWidth().padding(14.dp),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 Credentials(setup,authenticate)
                 if (setup) TextButton(onClick=reset) { Text("Cancelar pareamento") }
             } else if (scanning) {
@@ -167,7 +179,7 @@ fun Gate(paired: Boolean, setup: Boolean, busy: Boolean, error: String,
                     border=BorderStroke(1.dp,palette.outlineVariant)) {
                     Column(Modifier.padding(18.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
                         Step(1,"No computador, abra o cofre e escolha Parear Android.")
-                        Step(2,"Gere o código e leia com a câmera em até 2 minutos.")
+                        Step(2,"Gere o código e leia com a câmera antes de expirar.")
                     }
                 }
                 Button(onClick={
@@ -189,7 +201,7 @@ fun Gate(paired: Boolean, setup: Boolean, busy: Boolean, error: String,
                     supportingText={Text("Em branco, usa o endereço do QR.")})
                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Default.Lock,null,Modifier.size(17.dp),tint=palette.primary)
-                    Text("Use HTTPS em um IP privado da LAN. Em HTTP, o token trafega em texto claro.",style=MaterialTheme.typography.bodySmall,color=palette.onSurfaceVariant)
+                    Text("Use HTTPS em IP privado (LAN/Tailscale) ou hostname interno. Em HTTP, o token trafega em texto claro.",style=MaterialTheme.typography.bodySmall,color=palette.onSurfaceVariant)
                 }
             }
         }
@@ -262,7 +274,7 @@ fun Gate(paired: Boolean, setup: Boolean, busy: Boolean, error: String,
         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(5.dp)) { listOf(1,5,15,30,60).forEach { n ->
             FilterChip(selected=minutes==n,onClick={timeout(n)},label={Text(n.toString())})
         } }
-        Text("O cofre também tranca ao sair, inclusive ao escolher um documento pelo Android. Autentique-se ao voltar para concluir a operação.",color=palette.onSurfaceVariant)
+        Text("O cofre também tranca ao sair do aplicativo ou desligar a tela. Ao escolher fotos, vídeos ou arquivos pelo seletor do Android, a sessão permanece aberta dentro do tempo de inatividade.",color=palette.onSurfaceVariant)
         Button(onClick=lock,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),shape=RoundedCornerShape(16.dp)) {
             Icon(Icons.Default.Lock,null); Text("  Trancar")
         }
