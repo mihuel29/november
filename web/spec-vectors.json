@@ -1,0 +1,35 @@
+{
+  "password": "Cofre — açúcar 🔑",
+  "mk_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "kek_hex": "9a928eb691a09d9e9a7e2c4caa9dfd07489c90a51c321f797c054f3f314d6b57",
+  "header": {
+    "version": 1,
+    "kdf": {
+      "alg": "argon2id",
+      "m_kib": 65536,
+      "t": 3,
+      "p": 1,
+      "salt_b64": "ICEiIyQlJicoKSorLC0uLw=="
+    },
+    "wrap": {
+      "alg": "aes-256-gcm",
+      "nonce_b64": "MDEyMzQ1Njc4OTo7",
+      "ciphertext_b64": "6orO4+u9UUZ9pLmXh3hr7uKg0HfTFc1dYGEPkeYxHwqxX6G7TmAeLk+wdV3uS7hQ"
+    }
+  },
+  "log": {
+    "key_hex": "af87334c6961e686ba96bcab75c33fb7fcea58a1319cd1f6bc50771fc7d408af",
+    "plaintext_utf8": "{\"event_id\":\"11223344-5566-4788-99aa-bbccddeeff00\",\"ts_ms\":1765820000000,\"op\":\"NODE_RESTORE\",\"payload\":{\"node_id\":\"c735e188-0181-42ca-a7ca-c9259f165fcc\"}}",
+    "nonce_b64": "PD0+P0BBQkNERUZH",
+    "ciphertext_b64": "HRktfH3Z2SxhXU+CMHWYi7UimyBzGSeVnJMjNz9HQzdz6XyVXvOfRoWEbzB5OI9td7NaYjkOl1eIrKTqHEzhIJ7cFewoH2CNkxVMkAY2jf82G/DZPmHdE4G4qg6ZhFQnUetZ3pKe1Fe5w6iB8Ew7EETEoajmzIobtj2ODCst6GhZGbXm0IVgGa5WfoGZrhgXythVEz99W4Jy0xWE3MUi/MRDB2sgGqyrfkk="
+  },
+  "blob": {
+    "id": "808182838485868788898a8b8c8d8e8f",
+    "key_hex": "0704394cd8de2a41751ee05a622d4a8142f2dd5ae1094c45af9695236d50a79f",
+    "index": 16909060,
+    "last": true,
+    "aad_hex": "6368756e6b2d7631808182838485868788898a8b8c8d8e8f0102030401",
+    "plaintext_b64": "0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19g==",
+    "chunk_b64": "SElKS0xNTk9QUVJTtsbZzVSSYN6v5FLDguTZCqXglUN0N0KpYvCcxXaiuGIx96nQJK8G8qbLGA+LrX78YgGHKxY="
+  }
+}

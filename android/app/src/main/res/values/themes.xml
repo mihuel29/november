@@ -1,0 +1,13 @@
+<resources>
+    <style name="NovemberTheme" parent="NovemberBase"/>
+    <style name="NovemberBase" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0C1119</item>
+        <item name="android:colorBackground">#0C1119</item>
+        <item name="android:colorAccent">#65E2BF</item>
+        <item name="android:textColorPrimary">#F4F7FC</item>
+        <item name="android:textColorSecondary">#BCCADC</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#0C1119</item>
+        <item name="android:navigationBarColor">#0C1119</item>
+    </style>
+</resources>

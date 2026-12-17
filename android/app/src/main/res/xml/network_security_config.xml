@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- No HTTP by default. See docs/SELF_HOSTING.md for a private build's
+         single-host exception. Never enable cleartext in the base config. -->
+</network-security-config>

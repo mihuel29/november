@@ -1,0 +1,22 @@
+services:
+  vault:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      AUTH_MODE: ${AUTH_MODE:-}
+      AUTH_PROXY_HEADER: ${AUTH_PROXY_HEADER:-}
+      CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
+      CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
+    ports:
+      - "127.0.0.1:8480:8480"
+    volumes:
+      - vault-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  vault-data:

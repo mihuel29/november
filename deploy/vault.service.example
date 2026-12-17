@@ -1,0 +1,31 @@
+[Unit]
+Description=November encrypted vault
+After=network.target
+RequiresMountsFor=/var/lib/vault/data /opt/vault
+
+[Service]
+Type=exec
+User=vault
+Group=vault
+WorkingDirectory=/opt/vault
+EnvironmentFile=/etc/vault/vault.env
+ExecStart=/opt/vault/vault-server
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vault/data
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    # Release tags run these same checks through workflow_call.
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      # The race detector needs cgo; disable it only for the static build.
+      - run: go test -race ./...
+      - run: go vet ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/vault-server" .
+
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run check:sw
+
+  android:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      # The JVM tests also consume web/spec-vectors.json from the checkout.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"'
+      - run: chmod +x gradlew
+      - run: ./gradlew testDebugUnitTest --no-daemon
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+      - run: docker build --file Dockerfile --tag vault:ci .
+      - name: Smoke-test the read-only image on loopback
+        run: |
+          # Use a disposable anonymous volume, never a host data directory.
+          docker run -d --name vault-ci --read-only --tmpfs /tmp --cap-drop=ALL \
+            -v /data -p 127.0.0.1:8480:8480 -e AUTH_MODE=none vault:ci
+          trap 'docker logs vault-ci; docker rm -fv vault-ci' EXIT
+          for path in /healthz /sw.js /; do
+            status=$(curl -fsS --retry 10 --retry-delay 1 --retry-connrefused --retry-all-errors \
+              --max-time 10 -o "$RUNNER_TEMP/response" -w '%{http_code}' "http://127.0.0.1:8480$path")
+            echo "$path: $status"
+            test "$status" = 200
+            test -s "$RUNNER_TEMP/response"
+          done
