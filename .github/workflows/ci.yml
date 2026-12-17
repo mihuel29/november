@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    # A tag filter alone excludes branch pushes, including main.
+    branches: ['**']
     # Release tags run these same checks through workflow_call.
     tags-ignore: ['v*']
   pull_request:
